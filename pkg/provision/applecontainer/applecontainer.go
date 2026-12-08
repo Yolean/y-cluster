@@ -270,6 +270,11 @@ func runArgs(cfg config.ApplecontainerConfig, image string) ([]string, error) {
 		"--tmpfs", "/tmp",
 		"--env", registriesEnv,
 	}
+	if runtime.GOARCH == "arm64" {
+		// Registers an x86_64 binfmt handler (flag F) in the VM, so pods
+		// of amd64-only images run under Rosetta.
+		args = append(args, "--rosetta")
+	}
 	for _, pf := range cfg.PortForwards {
 		if pf.Host == "" {
 			return nil, fmt.Errorf("port forward to guest %s has no host port", pf.Guest)
