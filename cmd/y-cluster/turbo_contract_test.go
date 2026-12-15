@@ -105,6 +105,48 @@ func passesThrough(patterns []string, name string) bool {
 	return false
 }
 
+// the pnpm versions package.json accepts, as devEngines.packageManager
+const pnpmRange = ">=12.16.1 <13"
+
+// turbo runs the scripts with the package manager devEngines names; pnpm
+// with onFail error fails outside the range instead of switching to a
+// version of its own, which a packageManager field would make it do. pnpm
+// writes the lockfile on a run without one; committed, the run leaves the
+// tree as it was.
+func TestTurboContract_PackageManager(t *testing.T) {
+	raw, err := os.ReadFile(repoFile("package.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p struct {
+		PackageManager *string `json:"packageManager"`
+		DevEngines     struct {
+			PackageManager struct {
+				Name    string `json:"name"`
+				Version string `json:"version"`
+				OnFail  string `json:"onFail"`
+			} `json:"packageManager"`
+		} `json:"devEngines"`
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		t.Fatalf("package.json: %v", err)
+	}
+	pm := p.DevEngines.PackageManager
+	if pm.Name != "pnpm" || pm.Version != pnpmRange || pm.OnFail != "error" {
+		t.Errorf("package.json devEngines.packageManager %+v, want pnpm %s with onFail error", pm, pnpmRange)
+	}
+	if p.PackageManager != nil {
+		t.Errorf("package.json packageManager %q next to devEngines", *p.PackageManager)
+	}
+	lock, err := os.ReadFile(repoFile("pnpm-lock.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(lock), "specifier: '"+pnpmRange+"'") {
+		t.Errorf("pnpm-lock.yaml does not record pnpm %s", pnpmRange)
+	}
+}
+
 func TestTurboContract_TasksHaveScripts(t *testing.T) {
 	cfg := loadTurbo(t)
 	scripts := loadPackageScripts(t)
