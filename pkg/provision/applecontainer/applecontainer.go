@@ -57,6 +57,9 @@ const NodeIP = "10.199.0.1"
 // copied into.
 const registriesEnv = "Y_CLUSTER_REGISTRIES_B64"
 
+// hostArch is a variable so that tests can cover both architectures.
+var hostArch = runtime.GOARCH
+
 // entrypointScript runs as `sh -c` ahead of k3s on every start, with
 // the k3s server arguments as its own. `--read-only-path NONE` has
 // already made /proc/sys writable for kubelet; mount propagation
@@ -270,7 +273,7 @@ func runArgs(cfg config.ApplecontainerConfig, image string) ([]string, error) {
 		"--tmpfs", "/tmp",
 		"--env", registriesEnv,
 	}
-	if runtime.GOARCH == "arm64" {
+	if hostArch == "arm64" {
 		// Registers an x86_64 binfmt handler (flag F) in the VM, so pods
 		// of amd64-only images run under Rosetta.
 		args = append(args, "--rosetta")
