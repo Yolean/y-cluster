@@ -75,6 +75,22 @@ func TestRunArgs(t *testing.T) {
 	}
 }
 
+func TestRunArgs_Rosetta(t *testing.T) {
+	orig := hostArch
+	t.Cleanup(func() { hostArch = orig })
+	for arch, want := range map[string]bool{"arm64": true, "amd64": false} {
+		hostArch = arch
+		args, err := runArgs(defaultedConfig(t), "img")
+		if err != nil {
+			t.Fatal(err)
+		}
+		i := slices.Index(args, "img")
+		if got := slices.Contains(args[:i], "--rosetta"); got != want {
+			t.Errorf("%s: --rosetta before the image is %v, want %v", arch, got, want)
+		}
+	}
+}
+
 func TestRunArgs_BindAddress(t *testing.T) {
 	cfg := defaultedConfig(t)
 	cfg.BindAddress = "0.0.0.0"
