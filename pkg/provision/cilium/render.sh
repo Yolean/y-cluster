@@ -16,6 +16,27 @@
 # chart's cronJob generator, so every cluster creates its own CA at
 # install time and the manifests carry no key material (helm's default
 # generates one at render time, which would be committed and shared).
+#
+# WireGuard strict mode, both directions, so pod traffic between nodes
+# is dropped rather than sent or delivered unencrypted:
+#   - egress: a packet from the pod CIDR to the pod CIDR that leaves
+#     the node outside the WireGuard tunnel is dropped. That covers the
+#     window before a new pod's address has reached every node, when
+#     Cilium would otherwise send it in the clear. The CIDR is each
+#     distribution's pod network, passed to render below; it must
+#     follow the cluster's pod CIDR or pods outside it are not covered.
+#   - egress.allowRemoteNodeIdentities: lets through what Cilium knows
+#     as a remote node, which the chart and Cilium's encryption docs
+#     require in tunnel routing (the chart's default, kept here): each
+#     node's cilium_host address lies in the pod CIDR and is reached
+#     through the tunnel. Control-plane nodes are also remote nodes,
+#     and Cilium opts them out of node encryption so that a node can
+#     always reach the apiserver to publish a new WireGuard key.
+#     Pod-to-pod traffic is not node traffic and stays strict.
+#   - ingress: unencrypted pod traffic arriving from another node for a
+#     local pod is dropped. Node-to-node traffic is not covered by
+#     strict mode either way, only encrypted by nodeEncryption.
+# Strict egress covers IPv4 only; both distributions run IPv4 pods.
 set -euo pipefail
 cd "$(dirname "$0")"
 VERSION=1.20.2
@@ -24,14 +45,19 @@ command -v "$HELM" >/dev/null || { echo "render.sh: $HELM not on PATH (put ystac
 "$HELM" repo add cilium https://helm.cilium.io/ >/dev/null 2>&1 || true
 "$HELM" repo update cilium >/dev/null
 
+# render OUT POD_CIDR [helm args...]
 render() {
-  local out=$1; shift
+  local out=$1 podCIDR=$2; shift 2
   "$HELM" template cilium cilium/cilium --version "$VERSION" --namespace kube-system \
     --set ipam.mode=kubernetes \
     --set kubeProxyReplacement=false \
     --set encryption.enabled=true \
     --set encryption.type=wireguard \
     --set encryption.nodeEncryption=true \
+    --set encryption.strictMode.egress.enabled=true \
+    --set encryption.strictMode.egress.cidr="$podCIDR" \
+    --set encryption.strictMode.egress.allowRemoteNodeIdentities=true \
+    --set encryption.strictMode.ingress.enabled=true \
     --set hubble.tls.auto.method=cronJob \
     "$@" > "$out"
   if grep -q '^kind: Secret' "$out"; then
@@ -43,8 +69,10 @@ render() {
 
 # Talos's documented Cilium install with kube-proxy kept
 # (docs.siderolabs.com/kubernetes-guides/cni/deploying-cilium): no
-# SYS_MODULE (Talos loads no modules), cgroup v2 already mounted.
-render cilium-talos.yaml \
+# SYS_MODULE (Talos loads no modules), cgroup v2 already mounted. The
+# pod CIDR is Talos's default, which pkg/provision/glesys keeps
+# (constants.DefaultIPv4PodCIDR, also in its firewall rules).
+render cilium-talos.yaml 10.244.0.0/16 \
   --set 'securityContext.capabilities.ciliumAgent={CHOWN,KILL,NET_ADMIN,NET_RAW,IPC_LOCK,SYS_ADMIN,SYS_RESOURCE,DAC_OVERRIDE,FOWNER,SETGID,SETUID}' \
   --set 'securityContext.capabilities.cleanCiliumState={NET_ADMIN,SYS_ADMIN,SYS_RESOURCE}' \
   --set cgroup.autoMount.enabled=false \
@@ -61,8 +89,10 @@ render cilium-talos.yaml \
 # LoadBalancer Services to k3s ServiceLB; Cilium's LB-IPAM would
 # otherwise claim them too. One operator replica: the qemu provisioner
 # is a single node, and the second replica of the default two stays
-# Pending on its anti-affinity.
-render cilium-k3s.yaml \
+# Pending on its anti-affinity. The pod CIDR is k3s's default
+# cluster-cidr, which y-cluster does not set and k3s.serverConfig
+# cannot change (pkg/provision/k3s requiredSettings).
+render cilium-k3s.yaml 10.42.0.0/16 \
   --set operator.replicas=1 \
   --set defaultLBServiceIPAM=none \
   --set cni.chainingMode=portmap

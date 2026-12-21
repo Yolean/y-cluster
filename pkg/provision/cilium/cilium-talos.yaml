@@ -186,6 +186,10 @@ data:
   enable-wireguard: "true"
   wireguard-persistent-keepalive: "0s"
   encrypt-node: "true"
+  enable-encryption-strict-mode-ingress: "true"
+  enable-encryption-strict-mode-egress: "true"
+  encryption-strict-egress-cidr: "10.244.0.0/16"
+  encryption-strict-egress-allow-remote-node-identities: "true"
 
   enable-xt-socket-fallback: "true"
   install-no-conntrack-iptables-rules: "false"

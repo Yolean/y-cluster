@@ -222,7 +222,9 @@ tooling writes that file keeps it. qemu provision applies the same
 bundle over ssh and calls the same platform install, and both verbs
 also take a qemu config. `k3s.serverConfig` works for qemu too; keys
 the platform depends on (`flannel-backend`, `disable-network-policy`,
-`data-dir`, `write-kubeconfig`, `https-listen-port`) are refused.
+`cluster-cidr`, `data-dir`, `write-kubeconfig`, `https-listen-port`)
+are refused; Cilium's WireGuard strict mode is rendered for k3s's
+default pod network, 10.42.0.0/16.
 
 **Envoy Gateway: y-cluster's pin is a default, and a cluster's config
 can move past it.** A y-cluster release installs the Envoy Gateway

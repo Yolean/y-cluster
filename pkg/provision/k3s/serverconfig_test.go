@@ -83,6 +83,7 @@ func TestCiliumServerSettings_Refused(t *testing.T) {
 	for name, add := range map[string]map[string]any{
 		"flannel":         {"flannel-backend": "vxlan"},
 		"same value":      {"disable-network-policy": true},
+		"pod network":     {"cluster-cidr": "10.50.0.0/16"},
 		"data dir":        {"data-dir": "/srv/k3s"},
 		"kubeconfig path": {"write-kubeconfig": "/root/k3s.yaml"},
 		"apiserver port":  {"https-listen-port": "16443"},

@@ -5,6 +5,13 @@
 // no helm and every cluster gets the same manifest; the values are in
 // render.sh. Cilium is here for what flannel cannot do: encrypt pod
 // traffic between nodes (WireGuard) and enforce NetworkPolicy.
+// WireGuard runs in strict mode: pod traffic between nodes that is not
+// encrypted is dropped, leaving and arriving, instead of sent in the
+// clear. Strict egress covers one IPv4 CIDR per variant, the pod
+// network of its distribution (render.sh), so a cluster must keep its
+// pods there: Talos's default, which the glesys provisioner keeps, and
+// k3s's default cluster-cidr, which pkg/provision/k3s does not let
+// k3s.serverConfig change.
 package cilium
 
 import (

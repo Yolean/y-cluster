@@ -24,7 +24,8 @@
 #       y-cluster gateway example install --context <context> --hostname hello.<context>.local.test
 #       curl -k --resolve hello.<context>.local.test:443:<ipv4> https://hello.<context>.local.test
 #   - Cilium is the CNI (cni: cilium, the default): pod traffic
-#     between nodes is WireGuard-encrypted and NetworkPolicy is
+#     between nodes is WireGuard-encrypted, and dropped rather than
+#     sent unencrypted (strict mode), and NetworkPolicy is
 #     enforced. Clocks sync against ntp.se. Talos cluster discovery
 #     is off.
 #   - With workers > 0 the control plane is a dedicated small server

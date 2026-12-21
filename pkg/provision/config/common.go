@@ -496,7 +496,7 @@ type K3sConfig struct {
 	// ServerConfig is merged over y-cluster's k3s server settings by
 	// pkg/provision/k3s.CiliumServerSettings, which also says what
 	// is refused.
-	ServerConfig map[string]any `yaml:"serverConfig,omitempty" json:"serverConfig,omitempty" jsonschema:"description=qemu and host only. Additional k3s server settings in config.yaml form (flag names without dashes; values are strings or booleans or lists of strings) merged over y-cluster's: a key y-cluster sets as a default (write-kubeconfig-mode) is replaced; disable and tls-san entries are appended; flannel-backend and disable-network-policy and data-dir and write-kubeconfig and https-listen-port are refused because the platform depends on them. Example: {secrets-encryption: true}."`
+	ServerConfig map[string]any `yaml:"serverConfig,omitempty" json:"serverConfig,omitempty" jsonschema:"description=qemu and host only. Additional k3s server settings in config.yaml form (flag names without dashes; values are strings or booleans or lists of strings) merged over y-cluster's: a key y-cluster sets as a default (write-kubeconfig-mode) is replaced; disable and tls-san entries are appended; flannel-backend and disable-network-policy and cluster-cidr and data-dir and write-kubeconfig and https-listen-port are refused because the platform depends on them. Example: {secrets-encryption: true}."`
 }
 
 // applyCommonDefaults fills defaults that the reflective tag-default

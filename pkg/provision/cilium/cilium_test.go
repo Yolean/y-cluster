@@ -3,11 +3,15 @@ package cilium
 import (
 	"strings"
 	"testing"
+
+	"github.com/siderolabs/talos/pkg/machinery/constants"
 )
 
 // The embedded manifests are what render.sh says they are: the pinned
 // version, the shared settings the provisioners depend on, and each
-// variant's own.
+// variant's own. WireGuard strict egress names the pod network of each
+// distribution as the provisioners leave it: Talos's default, and k3s's
+// default cluster-cidr (pkg/provision/k3s refuses to change it).
 func TestManifests(t *testing.T) {
 	if Version == "unknown" || !strings.HasPrefix(Version, "1.") {
 		t.Errorf("version not readable from the manifest: %q", Version)
@@ -15,6 +19,9 @@ func TestManifests(t *testing.T) {
 	shared := []string{
 		`enable-wireguard: "true"`,
 		`encrypt-node: "true"`,
+		`enable-encryption-strict-mode-egress: "true"`,
+		`encryption-strict-egress-allow-remote-node-identities: "true"`,
+		`enable-encryption-strict-mode-ingress: "true"`,
 		`kube-proxy-replacement: "false"`,
 		`ipam: "kubernetes"`,
 		"kind: DaemonSet",
@@ -24,8 +31,12 @@ func TestManifests(t *testing.T) {
 		variant Variant
 		want    []string
 	}{
-		{Talos, []string{`cgroup-root: "/sys/fs/cgroup"`}},
+		{Talos, []string{
+			`cgroup-root: "/sys/fs/cgroup"`,
+			`encryption-strict-egress-cidr: "` + constants.DefaultIPv4PodCIDR + `"`,
+		}},
 		{K3s, []string{
+			`encryption-strict-egress-cidr: "10.42.0.0/16"`,
 			"cni-chaining-mode: portmap",
 			`default-lb-service-ipam: "none"`,
 			"/opt/cni/bin",
