@@ -211,6 +211,7 @@ data:
   direct-routing-skip-unreachable: "false"
 
 
+  ipv4-native-routing-cidr: 10.42.0.0/16
 
   enable-host-firewall: "false"
   # List of devices used to attach bpf_host.o (implements BPF NodePort,

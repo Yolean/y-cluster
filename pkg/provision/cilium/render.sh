@@ -20,11 +20,23 @@
 # WireGuard strict mode, both directions, so pod traffic between nodes
 # is dropped rather than sent or delivered unencrypted:
 #   - egress: a packet from the pod CIDR to the pod CIDR that leaves
-#     the node outside the WireGuard tunnel is dropped. That covers the
-#     window before a new pod's address has reached every node, when
-#     Cilium would otherwise send it in the clear. The CIDR is each
-#     distribution's pod network, passed to render below; it must
-#     follow the cluster's pod CIDR or pods outside it are not covered.
+#     the node outside the WireGuard tunnel is dropped. In tunnel
+#     routing a node encapsulates, and so encrypts, everything for the
+#     pod CIDR of every node it knows; what is left is a destination in
+#     no known node's pod CIDR, such as a pod on a node whose
+#     CiliumNode has not reached this one yet. The kernel routes that
+#     out of the node's own interface, where it would leave in the
+#     clear. The CIDR is each distribution's pod network, passed to
+#     render below; it must follow the cluster's pod CIDR or pods
+#     outside it are not covered.
+#   - ipv4NativeRoutingCIDR, set to the same pod CIDR, takes the pod
+#     CIDR out of Cilium's iptables masquerading. Without it the
+#     packet above is masqueraded to the node's address before it
+#     reaches the strict check, which then lets it out unencrypted
+#     because its source is no longer a pod (seen on k3s: a pod's UDP
+#     payload to an unowned pod address left the node in the clear).
+#     In tunnel routing the setting changes only that exclusion: what
+#     goes to the tunnel never left through masquerading.
 #   - egress.allowRemoteNodeIdentities: lets through what Cilium knows
 #     as a remote node, which the chart and Cilium's encryption docs
 #     require in tunnel routing (the chart's default, kept here): each
@@ -58,6 +70,7 @@ render() {
     --set encryption.strictMode.egress.cidr="$podCIDR" \
     --set encryption.strictMode.egress.allowRemoteNodeIdentities=true \
     --set encryption.strictMode.ingress.enabled=true \
+    --set ipv4NativeRoutingCIDR="$podCIDR" \
     --set hubble.tls.auto.method=cronJob \
     "$@" > "$out"
   if grep -q '^kind: Secret' "$out"; then

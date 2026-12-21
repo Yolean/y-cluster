@@ -142,7 +142,15 @@ those out as they do at provision.
 
 The k3s server must run with the settings of 'y-cluster k3s bundle'
 (no flannel, no network policy controller, traefik and local-storage
-disabled), and the context must exist ('y-cluster kubeconfig import').
+disabled, k3s's default cluster-cidr), and the context must exist
+('y-cluster kubeconfig import'). A cluster whose nodes have pod CIDRs
+outside 10.42.0.0/16, the network Cilium's WireGuard strict mode is
+rendered for, is refused before anything is applied.
+
+Cilium's agents read their ConfigMap only when they start: after an
+install that changed it on a running cluster, restart them with
+'kubectl -n kube-system rollout restart daemonset/cilium'
+(CILIUM_WIREGUARD.md, Existing clusters).
 
 Every step is a server-side apply, so a second run on an installed
 cluster changes nothing. --check applies nothing: it prints what an
