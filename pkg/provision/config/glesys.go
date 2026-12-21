@@ -85,7 +85,8 @@ type GlesysConfig struct {
 	ControlPlane GlesysControlPlane `yaml:"controlPlane,omitempty" json:"controlPlane,omitempty" jsonschema:"description=Sizing of the dedicated control-plane server, used when workers > 0. Defaults 4096 MB (Talos recommends 3946 MiB) and 2 cores."`
 
 	// CNI selects the pod network. cilium (default) encrypts pod
-	// traffic between nodes with WireGuard and enforces
+	// traffic between nodes with WireGuard, in strict mode so that
+	// unencrypted pod traffic between nodes is dropped, and enforces
 	// NetworkPolicy, which flannel, Talos's built-in, does neither
 	// of. flannel is the escape hatch for a single node where the
 	// install time matters more.

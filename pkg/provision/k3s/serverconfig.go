@@ -27,12 +27,15 @@ var listSettings = map[string]bool{"disable": true, "tls-san": true}
 
 // requiredSettings are the keys an addition cannot set. The platform
 // y-cluster installs depends on them: Cilium is the CNI and enforces
-// NetworkPolicy, the airgap images and the portmap link sit under the
-// default data dir, and the kubeconfig is read from KubeconfigPath with
-// the apiserver at 127.0.0.1:6443.
+// NetworkPolicy, Cilium's WireGuard strict mode is rendered for k3s's
+// default cluster-cidr (10.42.0.0/16, see pkg/provision/cilium), the
+// airgap images and the portmap link sit under the default data dir,
+// and the kubeconfig is read from KubeconfigPath with the apiserver at
+// 127.0.0.1:6443. A drop-in in ConfigPath+".d/" is not checked.
 var requiredSettings = []string{
 	"flannel-backend",
 	"disable-network-policy",
+	"cluster-cidr",
 	"data-dir",
 	"write-kubeconfig",
 	"https-listen-port",
