@@ -224,7 +224,20 @@ also take a qemu config. `k3s.serverConfig` works for qemu too; keys
 the platform depends on (`flannel-backend`, `disable-network-policy`,
 `cluster-cidr`, `data-dir`, `write-kubeconfig`, `https-listen-port`)
 are refused; Cilium's WireGuard strict mode is rendered for k3s's
-default pod network, 10.42.0.0/16.
+default pod network, 10.42.0.0/16, and `platform install` refuses a
+cluster whose nodes have pod CIDRs outside it.
+
+**Cilium: WireGuard between nodes, in strict mode.** On qemu, host
+and glesys (`cni: cilium`) Cilium encrypts pod traffic between nodes
+with WireGuard and drops pod traffic between nodes that would leave or
+arrive unencrypted. A single node has no traffic between nodes, so
+there it protects nothing. Pod traffic to and from a control-plane
+node is encrypted, but that node's own traffic is not
+(`allowRemoteNodeIdentities` and Cilium's control-plane opt-out), and
+an existing cluster's agents take the settings only when restarted
+after `platform install`. [CILIUM_WIREGUARD.md](CILIUM_WIREGUARD.md)
+has the details and the two-node test,
+`scripts/e2e-wireguard-strict-two-node.sh`.
 
 **Envoy Gateway: y-cluster's pin is a default, and a cluster's config
 can move past it.** A y-cluster release installs the Envoy Gateway
