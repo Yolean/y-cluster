@@ -19,6 +19,9 @@ if [ -n "${VERSION:-}" ]; then
   ldflags+=" -X main.version=$VERSION"
 fi
 
+# Embedded in every binary, whatever its platform.
+scripts/build-dockerhost-guest.sh
+
 for p in "${platforms[@]}"; do
   CGO_ENABLED=0 GOOS=${p%/*} GOARCH=${p#*/} go build -trimpath \
     -ldflags "$ldflags" \
