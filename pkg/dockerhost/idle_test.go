@@ -9,13 +9,14 @@ import (
 	"testing"
 )
 
-// reaperSandbox runs guest/idle.sh with ss, date and systemctl stubbed
-// and its paths in a temporary directory.
+// reaperSandbox runs guest/idle.sh with date and systemctl stubbed and its
+// paths, /proc/net included, in a temporary directory.
 type reaperSandbox struct {
 	t       *testing.T
 	root    string
 	now     int64
-	sockets string // ss -Htn state established output
+	sockets []string // lines of /proc/net/tcp and tcp6
+	extra   []string // more environment
 }
 
 func newReaperSandbox(t *testing.T) *reaperSandbox {
@@ -25,13 +26,12 @@ func newReaperSandbox(t *testing.T) *reaperSandbox {
 	}
 	root := t.TempDir()
 	bin := filepath.Join(root, "bin")
-	for _, d := range []string{bin, filepath.Join(root, "state")} {
+	for _, d := range []string{bin, filepath.Join(root, "state"), filepath.Join(root, "net")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 	stubs := map[string]string{
-		"ss":        "#!/bin/sh\ncat \"$STUB_SS\"\n",
 		"date":      "#!/bin/sh\necho \"$STUB_NOW\"\n",
 		"systemctl": "#!/bin/sh\necho \"$*\" >> \"$STUB_SYSTEMCTL\"\n",
 	}
@@ -64,17 +64,28 @@ func (r *reaperSandbox) read(name string) string {
 
 func (r *reaperSandbox) run(args ...string) string {
 	r.t.Helper()
-	r.write("ss.out", r.sockets)
+	tables := map[string]string{"tcp": procNetHeader, "tcp6": procNetHeader}
+	for _, s := range r.sockets {
+		table := "tcp"
+		if len(strings.Fields(s)[1]) > len("00000000:0000") {
+			table = "tcp6"
+		}
+		tables[table] += s
+	}
+	for name, content := range tables {
+		r.write(filepath.Join("net", name), content)
+	}
 	cmd := exec.Command("sh", append([]string{filepath.Join(r.root, "idle.sh")}, args...)...)
 	cmd.Env = append(os.Environ(),
 		"PATH="+filepath.Join(r.root, "bin")+":"+os.Getenv("PATH"),
-		"STUB_SS="+filepath.Join(r.root, "ss.out"),
 		"STUB_NOW="+strconv.FormatInt(r.now, 10),
 		"STUB_SYSTEMCTL="+filepath.Join(r.root, "systemctl.log"),
 		"Y_DOCKERHOST_STATE_DIR="+filepath.Join(r.root, "state"),
 		"Y_DOCKERHOST_REAPER_CONF="+filepath.Join(r.root, "reaper.conf"),
 		"Y_DOCKERHOST_CONSOLE="+filepath.Join(r.root, "console"),
+		"Y_DOCKERHOST_PROC_NET="+filepath.Join(r.root, "net"),
 	)
+	cmd.Env = append(cmd.Env, r.extra...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		r.t.Fatalf("idle.sh %v: %v\n%s", args, err, out)
@@ -86,22 +97,40 @@ func (r *reaperSandbox) poweredOff() bool {
 	return strings.Contains(r.read("systemctl.log"), "poweroff")
 }
 
-const (
-	sshSession   = "0 0 192.168.123.2:22 192.168.123.1:40000\n"
-	loopback     = "0 0 127.0.0.1:41000 127.0.0.1:2376\n0 0 127.0.0.1:2376 127.0.0.1:41000\n"
-	dockerClient = "0 0 192.168.123.2:2376 192.168.123.1:51234\n"
-	publishedV6  = "0 0 [::ffff:192.168.123.2]:32768 [::ffff:192.168.123.1]:51000\n"
+const procNetHeader = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+
+func sock(local, remote, state string) string {
+	return "   1: " + local + " " + remote + " " + state + " 00000000:00000000 02:00000A36 00000000     0        0 236 2 00000000200a319f 33 4 18 18 -1\n"
+}
+
+// 192.168.123.2 is the guest, 192.168.123.1 the host; 0016 is port 22,
+// 0948 is 2376. State 01 is established, 0A listening, 06 time-wait.
+var (
+	mapped          = "0000000000000000FFFF0000"
+	sshSession      = sock("027BA8C0:0016", "017BA8C0:9C40", "01")
+	sshSessionV6    = sock(mapped+"027BA8C0:0016", mapped+"017BA8C0:9C40", "01")
+	loopback        = sock("0100007F:A028", "0100007F:0948", "01")
+	resolver        = sock("0100007F:A028", "3500007F:0035", "01") // 127.0.0.53
+	loopbackV6      = sock("00000000000000000000000001000000:A028", "00000000000000000000000001000000:0948", "01")
+	loopbackMapped  = sock(mapped+"0100007F:0948", mapped+"0100007F:A028", "01")
+	listening       = sock("00000000:0948", "00000000:0000", "0A")
+	closed          = sock("027BA8C0:0948", "017BA8C0:C822", "06")
+	dockerClient    = sock("027BA8C0:0948", "017BA8C0:C822", "01")
+	dockerClientV6  = sock(mapped+"027BA8C0:0948", mapped+"017BA8C0:C738", "01")
+	registryToGuest = sock("027BA8C0:CEDC", "44465362:01BB", "01")
 )
 
 func TestIdleScript_Activity(t *testing.T) {
 	r := newReaperSandbox(t)
 	for _, tc := range []struct {
-		sockets, want string
+		sockets []string
+		want    string
 	}{
-		{"", "idle"},
-		{sshSession + loopback, "idle"},
-		{sshSession + dockerClient, "busy"},
-		{publishedV6, "busy"},
+		{nil, "idle"},
+		{[]string{sshSession, sshSessionV6, loopback, resolver, loopbackV6, loopbackMapped, listening, closed}, "idle"},
+		{[]string{sshSession, dockerClient}, "busy"},
+		{[]string{dockerClientV6}, "busy"},
+		{[]string{registryToGuest}, "busy"},
 	} {
 		r.sockets = tc.sockets
 		if got := r.run("status"); got != tc.want {
@@ -127,17 +156,17 @@ func TestIdleScript_Check(t *testing.T) {
 		name     string
 		created  int64 // seconds before now; 0 = not set up
 		lease    int64 // seconds before now
-		sockets  string
+		sockets  []string
 		conf     string
 		poweroff string // reason expected in the console, "" for none
 	}{
-		{"in use", 100, 7200, dockerClient, "", ""},
-		{"leased recently", 7200, 60, sshSession, "", ""},
-		{"idle past the timeout", 7200, 7200, sshSession, "", "idle for 7200s"},
-		{"past the maximum age", maxAge + 1, 10, "", "", "older than the maximum age"},
-		{"past the maximum age but in use", maxAge + 1, 10, dockerClient, "", ""},
-		{"not set up", 0, 7200, "", "", ""},
-		{"reaper off", 7200, 7200, "", "IDLE_TIMEOUT=0\nMAX_AGE=0\n", ""},
+		{"in use", 100, 7200, []string{dockerClient}, "", ""},
+		{"leased recently", 7200, 60, []string{sshSession}, "", ""},
+		{"idle past the timeout", 7200, 7200, []string{sshSession}, "", "idle for 7200s"},
+		{"past the maximum age", maxAge + 1, 10, nil, "", "older than the maximum age"},
+		{"past the maximum age but in use", maxAge + 1, 10, []string{dockerClient}, "", ""},
+		{"not set up", 0, 7200, nil, "", ""},
+		{"reaper off", 7200, 7200, nil, "IDLE_TIMEOUT=0\nMAX_AGE=0\n", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newReaperSandbox(t)
@@ -175,9 +204,9 @@ func TestIdleScript_LastActiveCounts(t *testing.T) {
 	r.write("reaper.conf", "IDLE_TIMEOUT=600\nMAX_AGE=86400\n")
 	r.write("state/created", strconv.FormatInt(r.now-7200, 10))
 	r.write("state/lease", strconv.FormatInt(r.now-7200, 10))
-	r.sockets = dockerClient
+	r.sockets = []string{dockerClient}
 	r.run("check")
-	r.sockets = ""
+	r.sockets = nil
 	r.now += 300
 	r.run("check")
 	if r.poweredOff() {
@@ -187,5 +216,28 @@ func TestIdleScript_LastActiveCounts(t *testing.T) {
 	r.run("check")
 	if !r.poweredOff() {
 		t.Fatal("still up 601s after the last activity")
+	}
+}
+
+// The applecontainer guest has no systemd, and a guest without IPv6 no tcp6.
+func TestIdleScript_WithoutSystemdOrIPv6(t *testing.T) {
+	r := newReaperSandbox(t)
+	r.write("off.sh", "echo off > \""+filepath.Join(r.root, "off")+"\"\n")
+	r.extra = []string{"Y_DOCKERHOST_POWEROFF=sh " + filepath.Join(r.root, "off.sh"), "Y_DOCKERHOST_CONSOLE=/dev/null", "Y_DOCKERHOST_PROC_NET=" + filepath.Join(r.root, "net4")}
+	r.write("reaper.conf", "IDLE_TIMEOUT=600\nMAX_AGE=86400\n")
+	r.write("state/created", strconv.FormatInt(r.now-7200, 10))
+	if err := os.Mkdir(filepath.Join(r.root, "net4"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r.write("net4/tcp", procNetHeader+dockerClient)
+	if got := r.run("status"); got != "busy" {
+		t.Fatalf("a docker client: %s", got)
+	}
+	r.write("net4/tcp", procNetHeader)
+	if out := r.run("check"); !strings.Contains(out, "powering off, idle") {
+		t.Errorf("output %q", out)
+	}
+	if r.read("off") == "" || r.poweredOff() {
+		t.Error("must power off with the command it was given")
 	}
 }

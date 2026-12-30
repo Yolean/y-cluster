@@ -106,7 +106,7 @@ func Exec(ctx context.Context, name string, argv []string, stdin io.Reader, stdo
 
 // ErrNotFound is returned when the named container is absent, so
 // teardown and preflight can treat that as a normal state.
-var ErrNotFound = errors.New("applecontainer: container not found")
+var ErrNotFound = errors.New("applecontainer: not found")
 
 // isNotFoundOutput recognises the CLI's "no such container":
 // `inspect` prints "container not found: <name>", stop and delete
@@ -272,4 +272,36 @@ func Reachable(timeout time.Duration) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	return SystemStatus(ctx) == nil
+}
+
+// NetworkCreate wraps `container network create --subnet <cidr> <name>`:
+// a NAT network whose containers the Mac reaches at their own addresses.
+func NetworkCreate(ctx context.Context, name, subnet string) error {
+	out, err := Run(ctx, nil, "network", "create", "--subnet", subnet, name)
+	if err != nil {
+		return fmt.Errorf("%s: %w", strings.TrimSpace(string(out)), err)
+	}
+	return nil
+}
+
+// NetworkRemove deletes a network, ErrNotFound when there is none.
+func NetworkRemove(ctx context.Context, name string) error { return remove(ctx, "network", name) }
+
+// VolumeRemove is VolumeDelete that tells a missing volume, ErrNotFound,
+// from one it could not delete.
+func VolumeRemove(ctx context.Context, name string) error { return remove(ctx, "volume", name) }
+
+// remove asks first: delete says the same for a missing object as for
+// one in use.
+func remove(ctx context.Context, kind, name string) error {
+	if out, err := Run(ctx, nil, kind, "inspect", name); err != nil {
+		if isNotFoundOutput(out) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("%s: %w", strings.TrimSpace(string(out)), err)
+	}
+	if out, err := Run(ctx, nil, kind, "delete", name); err != nil {
+		return fmt.Errorf("%s: %w", strings.TrimSpace(string(out)), err)
+	}
+	return nil
 }

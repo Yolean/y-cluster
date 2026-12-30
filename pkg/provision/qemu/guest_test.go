@@ -20,6 +20,7 @@ func TestRenderGuestUserData_JoinsProviderDocument(t *testing.T) {
 			{Path: "/etc/a.pem", Permissions: "0600", Content: tricky},
 			{Path: "/usr/local/sbin/setup", Permissions: "0755", Content: "#!/bin/sh\nset -eu\necho 'quoted \"twice\"'\n"},
 			{Path: "/etc/no-trailing-newline", Permissions: "0644", Content: "x"},
+			{Path: "/usr/local/bin/program", Permissions: "0755", Encoding: "gz+b64", Content: "H4sIAAAAAAAA/w=="},
 		},
 		RunCmd: []string{"/usr/local/sbin/setup", "echo done"},
 	}
@@ -37,6 +38,7 @@ func TestRenderGuestUserData_JoinsProviderDocument(t *testing.T) {
 			WriteFiles []struct {
 				Path        string `json:"path"`
 				Permissions string `json:"permissions"`
+				Encoding    string `json:"encoding"`
 				Content     string `json:"content"`
 			} `json:"write_files"`
 			RunCmd []string `json:"runcmd"`
@@ -62,7 +64,7 @@ func TestRenderGuestUserData_JoinsProviderDocument(t *testing.T) {
 		n := len(parsed.WriteFiles)
 		got := parsed.WriteFiles[n-len(spec.Files):]
 		for i, f := range spec.Files {
-			if got[i].Path != f.Path || got[i].Permissions != f.Permissions || got[i].Content != f.Content {
+			if got[i].Path != f.Path || got[i].Permissions != f.Permissions || got[i].Encoding != f.Encoding || got[i].Content != f.Content {
 				t.Errorf("file %d round-tripped as %+v, want %+v", i, got[i], f)
 			}
 		}

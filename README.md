@@ -74,12 +74,15 @@ Subcommand groups:
 - **cache info / purge** -- inspect or wipe y-cluster's shared
   download cache (k3s airgap bundles, image OCI layouts).
 - **dockerhost provision / env / status / teardown** -- dockerd and
-  buildkitd in one KVM guest per machine, for hosts that must not run
-  a container daemon: `eval "$(y-cluster dockerhost env)"` points
-  docker, Testcontainers and buildctl at it over TLS with client
+  buildkitd in one guest VM per machine: a KVM guest for hosts that
+  must not run a container daemon, or a container on Apple's container
+  tool for Macs without Docker Desktop. `eval "$(y-cluster dockerhost env)"`
+  points docker, Testcontainers and buildctl at it over TLS with client
   certificates. Every session of the user shares the daemon, its
-  images and its build cache. The guest's tap device is a one-time
-  root step y-cluster never takes. Advisories for its pinned dockerd,
+  images and its build cache. The daemon is always remote and refuses
+  what only works with a local one: bind mounts of host paths and ports
+  published on 127.0.0.1. The KVM guest's tap device is a one-time
+  root step y-cluster never takes; macOS needs no preparation. Advisories for its pinned dockerd,
   containerd and buildkitd are followed by the y-cluster maintainer,
   and new pins ship as y-cluster releases. See
   [DOCKERHOST.md](DOCKERHOST.md): the design, the root setup,

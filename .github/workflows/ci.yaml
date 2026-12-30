@@ -147,6 +147,12 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      # Not checked in, and y-cluster embeds what is there: the test fails
+      # when it is not.
+      - name: Build the dockerhost guest's helper
+        run: |
+          scripts/build-dockerhost-guest.sh
+          Y_CLUSTER_REQUIRE_GUEST_HELPER=1 go test -count=1 -run '^TestRemoteOnlyHelper$' ./pkg/dockerhost/
       - name: Build y-cluster
         env:
           CGO_ENABLED: "0"

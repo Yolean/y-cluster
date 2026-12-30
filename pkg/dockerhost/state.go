@@ -10,8 +10,9 @@ import (
 	"time"
 )
 
-// guestName is the qemu VM's name. One dockerhost per machine: the
-// name is not configurable, as host Docker has always been one daemon.
+// guestName is the guest's name in the inventory and the qemu VM's.
+// One dockerhost per machine: the name is not configurable, as host
+// Docker has always been one daemon.
 const guestName = "dockerhost"
 
 // DirEnv overrides the state directory. y-cluster's tests use it; on a
@@ -30,6 +31,13 @@ func DefaultDir() (string, error) {
 		return "", err
 	}
 	return filepath.Join(home, ".cache", "y-cluster-dockerhost"), nil
+}
+
+// isDefaultDir reports whether p is the machine's dockerhost, not a
+// directory that DirEnv chose.
+func isDefaultDir(p paths) bool {
+	home, err := os.UserHomeDir()
+	return err == nil && p.dir() == filepath.Join(home, ".cache", "y-cluster-dockerhost")
 }
 
 // paths lays out the state directory, which is 0700: it holds the
@@ -59,7 +67,11 @@ const stateVersion = 1
 // directory. Written 0600 and atomically.
 type State struct {
 	Version int `json:"version"`
-	// Network is the tap configuration, or the test harness.
+	// Provider is where the guest runs. Empty in the state of guests
+	// made before there was a choice, which are qemu's.
+	Provider string `json:"provider,omitempty"`
+	// Network is the provider's network configuration, or the test
+	// harness.
 	Network      Network       `json:"network"`
 	TestForwards *TestForwards `json:"testForwards,omitempty"`
 	// Address, DockerPort and BuildkitPort are what clients dial; the
@@ -86,13 +98,21 @@ type State struct {
 	Pins         Pins       `json:"pins"`
 }
 
-// ImageState records the verified cloud image the guest's disk is
-// backed by.
+func (s State) provider() string {
+	if s.Provider == "" {
+		return ProviderQEMU
+	}
+	return s.Provider
+}
+
+// ImageState records the image the guest was made from: the verified
+// cloud image its disk is backed by, or the container image that
+// y-cluster pins by digest, which has no signature of its own.
 type ImageState struct {
 	SHA256   string    `json:"sha256"`
 	URL      string    `json:"url"`
-	SignedBy string    `json:"signedBy"`
-	SignedAt time.Time `json:"signedAt"`
+	SignedBy string    `json:"signedBy,omitempty"`
+	SignedAt time.Time `json:"signedAt,omitzero"`
 }
 
 // Pins are the guest definition's versions at creation.
@@ -100,10 +120,26 @@ type Pins struct {
 	Docker     string `json:"docker"`
 	Containerd string `json:"containerd"`
 	BuildKit   string `json:"buildkit"`
+	// Image is the digest of the applecontainer guest's image.
+	Image string `json:"image,omitempty"`
+	// Guest is guestRevision.
+	Guest int `json:"guest,omitempty"`
 }
 
-func currentPins() Pins {
-	return Pins{Docker: DockerVersion, Containerd: ContainerdVersion, BuildKit: BuildKitVersion}
+func currentPins(provider string) Pins {
+	p := Pins{Docker: DockerVersion, Containerd: ContainerdVersion, BuildKit: BuildKitVersion, Guest: guestRevision}
+	if provider == ProviderApplecontainer {
+		p.Image = dindSHA256
+	}
+	return p
+}
+
+func (p Pins) String() string {
+	s := fmt.Sprintf("docker %s, containerd %s, buildkit %s, guest definition %d", p.Docker, p.Containerd, p.BuildKit, p.Guest)
+	if p.Image != "" {
+		s += ", image sha256:" + p.Image
+	}
+	return s
 }
 
 // errNoState is loadState's answer when no guest was provisioned.

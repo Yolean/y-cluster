@@ -27,7 +27,10 @@ type GuestFile struct {
 	Path string `json:"path"`
 	// Permissions is an octal mode string such as "0600".
 	Permissions string `json:"permissions"`
-	Content     string `json:"content"`
+	// Encoding is how Content is encoded, for binary files: cloud-init's
+	// "gz+b64" and the like. Empty is plain text.
+	Encoding string `json:"encoding,omitempty"`
+	Content  string `json:"content"`
 }
 
 // GuestSpec is what a caller of ProvisionGuest adds to a plain guest.

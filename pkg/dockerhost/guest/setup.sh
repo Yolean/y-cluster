@@ -38,6 +38,11 @@ install -d -m 0755 /var/lib/y-cluster-dockerhost
 [ -s /var/lib/y-cluster-dockerhost/created ] || date +%s > /var/lib/y-cluster-dockerhost/created
 date +%s > /var/lib/y-cluster-dockerhost/lease
 
+# Before the packages: dockerd starts when it is installed, and not without
+# the plugin.
+systemctl daemon-reload
+systemctl enable --now y-cluster-dockerhost-remote-only.service
+
 echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable" \
   > /etc/apt/sources.list.d/docker.list
 # unattended-upgrades may hold the dpkg lock on a first boot.
