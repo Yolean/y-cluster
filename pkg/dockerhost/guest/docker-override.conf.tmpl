@@ -1,6 +1,11 @@
 # y-cluster dockerhost: dockerd also listens on TCP {{.DockerPort}}, with TLS and
 # client verification from /etc/docker/daemon.json. The unix socket stays
 # socket-activated (fd://) and is root's only, inside the guest.
+[Unit]
+# dockerd does not start without the authorization plugin daemon.json names.
+Wants=y-cluster-dockerhost-remote-only.service
+After=y-cluster-dockerhost-remote-only.service
+
 [Service]
 ExecStart=
 ExecStart=/usr/bin/dockerd -H fd:// -H tcp://0.0.0.0:{{.DockerPort}} --containerd=/run/containerd/containerd.sock

@@ -1,9 +1,13 @@
 {
+{{- if .Hosts}}
+  "hosts": [{{range $i, $h := .Hosts}}{{if $i}}, {{end}}"{{$h}}"{{end}}],
+{{- end}}
   "tls": true,
   "tlsverify": true,
   "tlscacert": "{{.TLSDir}}/ca.pem",
   "tlscert": "{{.TLSDir}}/server-cert.pem",
   "tlskey": "{{.TLSDir}}/server-key.pem",
+  "authorization-plugins": ["{{.RemoteOnly}}"],
   "log-driver": "json-file",
   "log-opts": {"max-size": "20m", "max-file": "3"}
 }

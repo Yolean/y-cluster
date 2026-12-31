@@ -1,9 +1,11 @@
-// Package dockerhost runs dockerd and buildkitd in a KVM guest, made
-// by the qemu provider, and tells clients how to reach them: builds and
-// Testcontainers suites run on the host as clients of a daemon that is
-// root only inside the guest. One guest per machine, shared by every
-// session of the user, reached over TLS with client certificates on an
-// address of its own on a tap device that root prepared once.
+// Package dockerhost runs dockerd and buildkitd in a guest VM and tells
+// clients how to reach them: builds and Testcontainers suites run on the
+// host as clients of a daemon that is root only inside the guest. The
+// guest is made by the qemu provider, on a tap device that root prepared
+// once, or by Apple's container tool on macOS. One guest per machine,
+// shared by every session of the user, reached over TLS with client
+// certificates on an address of its own. The daemon is always remote to
+// its clients, and refuses what only works with a local one.
 // DOCKERHOST.md in the repository root is the design and the operator's
 // guide.
 package dockerhost
@@ -20,7 +22,6 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/Yolean/y-cluster/pkg/inventory"
-	"github.com/Yolean/y-cluster/pkg/provision/qemu"
 	"github.com/Yolean/y-cluster/pkg/shquote"
 )
 
@@ -31,9 +32,10 @@ type Options struct {
 	// Config is defaulted and valid (LoadConfig, or ApplyDefaults and
 	// Validate).
 	Config Config
-	// ImageDir holds the verified cloud images. Empty is Dir/images,
-	// where provision keeps only the image the current guest is backed
-	// by; a directory given here is shared and never pruned.
+	// ImageDir holds the verified downloads: cloud images, or the
+	// applecontainer guest's BuildKit. Empty is Dir/images, where
+	// provision keeps only what the current guest was made from; a
+	// directory given here is shared and never pruned.
 	ImageDir string
 }
 
@@ -46,7 +48,7 @@ const (
 	// Restarted: a stopped guest (powered off by its idle reaper)
 	// booted again from its disk, image and build caches intact.
 	Restarted Outcome = "restarted"
-	// Created: a new guest from the newest signed cloud image.
+	// Created: a new guest.
 	Created Outcome = "created"
 )
 
@@ -62,9 +64,6 @@ const (
 	// hardAgeGrace: past its maximum age a guest that is in use right
 	// now is left alone, for this long at most.
 	hardAgeGrace = 24 * time.Hour
-	// cloudInitTimeout bounds the first boot: package installs and two
-	// downloads.
-	cloudInitTimeout = 15 * time.Minute
 	// readyTimeout bounds the wait for both daemons after a boot.
 	readyTimeout = 3 * time.Minute
 	// inventoryKey names the host inventory record. Not a kubeconfig
@@ -72,14 +71,8 @@ const (
 	inventoryKey = "y-cluster-dockerhost"
 )
 
-// Test seams.
-var (
-	nowFunc      = time.Now
-	guestRunning = func(vmDir string) (int, bool) { return qemu.GuestPID(vmDir, guestName) }
-	guestExec    = func(ctx context.Context, vmDir, command string) ([]byte, error) {
-		return qemu.GuestExec(ctx, vmDir, guestName, command)
-	}
-)
+// nowFunc is a test seam.
+var nowFunc = time.Now
 
 // Provision makes sure the machine's dockerhost guest runs and answers,
 // and returns its state. It is idempotent and cheap when the guest is
@@ -87,11 +80,10 @@ var (
 // call also renews the guest's lease against the idle reaper.
 //
 // An existing guest is reused when it runs and answers, booted again
-// when its idle reaper powered it off, and replaced by a new one from
-// the newest signed cloud image when it is older than the maximum age
-// (once nobody uses it, and in any case a day later), when this
-// y-cluster pins other daemon versions (once nobody uses it), when the
-// configuration changed, or when it does not answer.
+// when its idle reaper powered it off, and replaced by a new one when it
+// is older than the maximum age (once nobody uses it, and in any case a
+// day later), when this y-cluster pins other daemon versions (once nobody
+// uses it), when the configuration changed, or when it does not answer.
 func Provision(ctx context.Context, opts Options, logger *zap.Logger) (Result, error) {
 	if logger == nil {
 		logger = zap.NewNop()
@@ -121,17 +113,31 @@ func provisionLocked(ctx context.Context, p paths, opts Options, logger *zap.Log
 	case err != nil:
 		return Result{}, err
 	default:
-		res, reason := useExisting(ctx, p, st, opts.Config, limits, logger)
+		b := newBackend(st.provider(), p, logger)
+		// Or a guest that is fine would be replaced.
+		if err := b.ready(ctx); err != nil {
+			return Result{}, err
+		}
+		res, reason := useExisting(ctx, b, p, st, opts.Config, limits, logger)
 		if res != nil {
 			return *res, nil
 		}
-		logger.Info("replacing the dockerhost guest", zap.String("reason", reason))
+		replaced = reason
+	}
+	b := newBackend(opts.Config.Provider, p, logger)
+	// Before an existing guest goes: a download that fails must not cost
+	// it its images.
+	img, err := b.prepare(ctx, opts)
+	if err != nil {
+		return Result{}, err
+	}
+	if replaced != "" {
+		logger.Info("replacing the dockerhost guest", zap.String("reason", replaced))
 		if err := teardownLocked(p, logger); err != nil {
 			return Result{}, err
 		}
-		replaced = reason
 	}
-	res, err := create(ctx, p, opts, limits, logger)
+	res, err := create(ctx, b, img, p, opts.Config, limits, logger)
 	res.Replaced = replaced
 	return res, err
 }
@@ -164,8 +170,8 @@ func decideExisting(st State, cfg Config, running bool, now time.Time, busy func
 	switch {
 	case age >= maxAge:
 		soft = fmt.Sprintf("it is %s old, past the maximum age of %s", age.Round(time.Minute), maxAge)
-	case st.Pins != currentPins():
-		soft = fmt.Sprintf("this y-cluster pins %s, the guest runs %s", pinsString(currentPins()), pinsString(st.Pins))
+	case st.Pins != currentPins(st.provider()):
+		soft = fmt.Sprintf("this y-cluster pins %s, the guest runs %s", currentPins(st.provider()), st.Pins)
 	}
 	if !running {
 		if soft != "" {
@@ -179,13 +185,12 @@ func decideExisting(st State, cfg Config, running bool, now time.Time, busy func
 	return actReuse, soft
 }
 
-func pinsString(p Pins) string {
-	return fmt.Sprintf("docker %s, containerd %s, buildkit %s", p.Docker, p.Containerd, p.BuildKit)
-}
-
 // drift lists what of the configuration the guest was made with
 // differs from cfg, beyond the reaper's limits (a lease updates those).
 func drift(st State, cfg Config) string {
+	if st.provider() != cfg.Provider {
+		return "provider"
+	}
 	var d []string
 	if (st.TestForwards == nil) != (cfg.TestForwards == nil) ||
 		(st.TestForwards != nil && *st.TestForwards != *cfg.TestForwards) {
@@ -205,19 +210,19 @@ func drift(st State, cfg Config) string {
 
 // useExisting reuses or restarts the guest st describes. A nil result
 // means it has to be replaced, for the reason given.
-func useExisting(ctx context.Context, p paths, st State, cfg Config, limits reaperLimits, logger *zap.Logger) (*Result, string) {
-	_, running := guestRunning(p.vm())
-	busy := func() bool { return guestBusy(ctx, p, logger) }
+func useExisting(ctx context.Context, b backend, p paths, st State, cfg Config, limits reaperLimits, logger *zap.Logger) (*Result, string) {
+	_, running := b.running()
+	busy := func() bool { return guestBusy(ctx, b, logger) }
 	act, reason := decideExisting(st, cfg, running, nowFunc(), busy)
 	switch act {
 	case actReplace:
 		return nil, reason
 	case actRestart:
 		logger.Info("booting the stopped dockerhost guest from its disk")
-		if _, err := qemu.StartGuest(ctx, p.vm(), guestName, logger); err != nil {
+		if err := b.start(ctx); err != nil {
 			return nil, "it did not boot again: " + err.Error()
 		}
-		if err := waitHealthy(ctx, st, p.client(), logger); err != nil {
+		if err := waitHealthy(ctx, b, st, p.client(), logger); err != nil {
 			return nil, "it did not answer after booting again: " + err.Error()
 		}
 		st.BootedAt = nowFunc()
@@ -229,7 +234,7 @@ func useExisting(ctx context.Context, p paths, st State, cfg Config, limits reap
 			return nil, "it does not answer: " + h.Err().Error()
 		}
 	}
-	renewLease(ctx, p, limits, logger)
+	renewLease(ctx, b, limits, logger)
 	st.IdleTimeout, st.MaxAge = cfg.IdleTimeout, cfg.MaxAge
 	if err := saveState(p, st); err != nil {
 		logger.Warn("could not save dockerhost state", zap.Error(err))
@@ -242,36 +247,17 @@ func useExisting(ctx context.Context, p paths, st State, cfg Config, limits reap
 	return &Result{State: st, Outcome: out}, ""
 }
 
-// create makes a new guest. On failure the half-made guest is torn
+// create makes a new guest from what b prepared. On failure the half-made guest is torn
 // down, its console log kept as last-failure-console.log.
-func create(ctx context.Context, p paths, opts Options, limits reaperLimits, logger *zap.Logger) (Result, error) {
-	cfg := opts.Config
-	qcfg, err := cfg.qemuConfig(p.vm())
-	if err != nil {
-		return Result{}, err
-	}
-	if err := qemu.CheckPrerequisites(); err != nil {
-		return Result{}, err
-	}
-	imageDir, prune := opts.ImageDir, false
-	if imageDir == "" {
-		imageDir, prune = p.images(), true
-	}
-	img, err := qemu.EnsureVerifiedCloudImage(ctx, imageDir, logger)
-	if err != nil {
-		return Result{}, err
-	}
+func create(ctx context.Context, b backend, img ImageState, p paths, cfg Config, limits reaperLimits, logger *zap.Logger) (Result, error) {
 	ep := cfg.endpoint()
 	now := nowFunc()
 	material, err := issueTLS(ep.Address, now)
 	if err != nil {
 		return Result{}, err
 	}
-	spec, err := guestSpec(img.Path, material, limits)
-	if err != nil {
-		return Result{}, err
-	}
 	st := State{
+		Provider:     cfg.Provider,
 		TestForwards: cfg.TestForwards,
 		Address:      ep.Address.String(),
 		DockerPort:   ep.DockerPort,
@@ -283,8 +269,8 @@ func create(ctx context.Context, p paths, opts Options, limits reaperLimits, log
 		MaxAge:       cfg.MaxAge,
 		CreatedAt:    now,
 		CertNotAfter: material.NotAfter,
-		CloudImage:   ImageState{SHA256: img.SHA256, URL: img.URL, SignedBy: img.SignedBy, SignedAt: img.SignedAt},
-		Pins:         currentPins(),
+		CloudImage:   img,
+		Pins:         currentPins(cfg.Provider),
 	}
 	if cfg.TestForwards == nil {
 		st.Network = cfg.Network
@@ -295,7 +281,7 @@ func create(ctx context.Context, p paths, opts Options, limits reaperLimits, log
 		return Result{}, err
 	}
 	fail := func(err error) (Result, error) {
-		keepConsoleLog(p, logger)
+		keepConsoleLog(b, p, logger)
 		logger.Warn("dockerhost provision failed; removing the half-made guest", zap.Error(err))
 		if terr := teardownLocked(p, logger); terr != nil {
 			logger.Warn("teardown after the failed provision failed too", zap.Error(terr))
@@ -306,19 +292,14 @@ func create(ctx context.Context, p paths, opts Options, limits reaperLimits, log
 		return fail(err)
 	}
 	logger.Info("creating the dockerhost guest",
+		zap.String("provider", cfg.Provider),
 		zap.String("address", st.Address),
 		zap.String("image", img.SHA256[:16]),
 		zap.String("docker", DockerVersion), zap.String("containerd", ContainerdVersion), zap.String("buildkit", BuildKitVersion))
-	if _, err := qemu.ProvisionGuest(ctx, qcfg, spec, logger); err != nil {
+	if err := b.boot(ctx, cfg, material, limits); err != nil {
 		return fail(err)
 	}
-	if err := waitCloudInit(ctx, p, logger); err != nil {
-		return fail(err)
-	}
-	if err := qemu.RemoveGuestUserData(p.vm(), guestName); err != nil {
-		logger.Warn("could not remove the guest's user-data", zap.Error(err))
-	}
-	if err := waitHealthy(ctx, st, p.client(), logger); err != nil {
+	if err := waitHealthy(ctx, b, st, p.client(), logger); err != nil {
 		return fail(err)
 	}
 	st.ReadyAt = nowFunc()
@@ -327,79 +308,55 @@ func create(ctx context.Context, p paths, opts Options, limits reaperLimits, log
 		return fail(err)
 	}
 	recordInventory(p, st, logger)
-	if prune {
-		if removed, err := qemu.PruneCloudImages(imageDir, img.Path); err != nil {
-			logger.Warn("could not prune old cloud images", zap.Error(err))
-		} else if len(removed) > 0 {
-			logger.Info("pruned old cloud images", zap.Strings("removed", removed))
-		}
-	}
 	return Result{State: st, Outcome: Created}, nil
 }
 
-// waitCloudInit polls cloud-init in the guest until the first boot is
-// over. An error carries the end of the setup output.
-func waitCloudInit(ctx context.Context, p paths, logger *zap.Logger) error {
-	ctx, cancel := context.WithTimeout(ctx, cloudInitTimeout)
-	defer cancel()
-	logger.Info("waiting for the guest's first boot (cloud-init: dockerd, buildkitd)", zap.Duration("timeout", cloudInitTimeout))
-	start := time.Now()
-	last := ""
-	for {
-		out, err := guestExec(ctx, p.vm(), "cloud-init status")
-		if err == nil || len(out) > 0 {
-			last = strings.TrimSpace(string(out))
-		}
-		switch {
-		case strings.Contains(last, "status: done"):
-			logger.Info("first boot done", zap.Duration("took", time.Since(start).Round(time.Second)))
-			return nil
-		case strings.Contains(last, "status: error"):
-			tail, _ := guestExec(context.Background(), p.vm(), "sudo tail -n 60 /var/log/cloud-init-output.log")
-			return fmt.Errorf("the guest's first boot failed (cloud-init %s); end of its output:\n%s", last, tail)
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("the guest's first boot did not finish within %s (cloud-init %q)", cloudInitTimeout, last)
-		case <-time.After(5 * time.Second):
-		}
-	}
-}
-
-// waitHealthy polls both daemons until they answer.
-func waitHealthy(ctx context.Context, st State, clientDir string, logger *zap.Logger) error {
+// waitHealthy polls both daemons until they answer, or the guest stops.
+func waitHealthy(ctx context.Context, b backend, st State, clientDir string, logger *zap.Logger) error {
 	ctx, cancel := context.WithTimeout(ctx, readyTimeout)
 	defer cancel()
+	missing := 0
 	for {
 		h := checkHealth(ctx, st, clientDir)
 		if h.OK() {
 			logger.Info("dockerd and buildkitd answer over TLS", zap.String("dockerd", h.Docker))
 			return nil
 		}
+		// Twice: the caller replaces the guest, and one failed look at the
+		// host is no reason to.
+		if _, running := b.running(); running {
+			missing = 0
+		} else if missing++; missing > 1 {
+			return fmt.Errorf("the guest stopped before its daemons answered: %w", h.Err())
+		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("no answer within %s: %w", readyTimeout, h.Err())
-		case <-time.After(3 * time.Second):
+			err := fmt.Errorf("no answer within %s: %w", readyTimeout, h.Err())
+			if hint := b.unreachableHint(); hint != "" {
+				err = fmt.Errorf("%w\n%s", err, hint)
+			}
+			return err
+		case <-time.After(500 * time.Millisecond):
 		}
 	}
 }
 
 // renewLease tells the guest's idle reaper that someone wants the
 // guest, and passes it the current limits. Best-effort.
-func renewLease(ctx context.Context, p paths, limits reaperLimits, logger *zap.Logger) {
+func renewLease(ctx context.Context, b backend, limits reaperLimits, logger *zap.Logger) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if out, err := guestExec(ctx, p.vm(), limits.leaseCommand()); err != nil {
+	if out, err := b.exec(ctx, limits.leaseCommand()); err != nil {
 		logger.Warn("could not renew the guest's lease; its idle reaper counts from the last renewal", zap.Error(err), zap.ByteString("output", out))
 	}
 }
 
 // guestBusy asks the guest's reaper whether anyone uses it. Unknown
-// reads as idle: a guest that cannot answer ssh is no one's.
-func guestBusy(ctx context.Context, p paths, logger *zap.Logger) bool {
+// reads as idle: a guest that cannot answer is no one's.
+func guestBusy(ctx context.Context, b backend, logger *zap.Logger) bool {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	out, err := guestExec(ctx, p.vm(), "sudo "+guestIdleCommand+" status")
+	out, err := b.exec(ctx, guestIdleCommand+" status")
 	if err != nil {
 		logger.Warn("could not ask the guest whether it is in use", zap.Error(err))
 		return false
@@ -407,10 +364,9 @@ func guestBusy(ctx context.Context, p paths, logger *zap.Logger) bool {
 	return strings.TrimSpace(string(out)) == "busy"
 }
 
-func keepConsoleLog(p paths, logger *zap.Logger) {
-	src := filepath.Join(p.vm(), guestName+"-console.log")
-	data, err := os.ReadFile(src)
-	if err != nil {
+func keepConsoleLog(b backend, p paths, logger *zap.Logger) {
+	data := b.console()
+	if len(data) == 0 {
 		return
 	}
 	dst := filepath.Join(p.dir(), "last-failure-console.log")
@@ -420,7 +376,7 @@ func keepConsoleLog(p paths, logger *zap.Logger) {
 }
 
 // Teardown stops and removes the guest, its disk, its certificates and
-// its state. The verified cloud images stay for the next provision.
+// its state. The verified downloads stay for the next provision.
 // Idempotent.
 func Teardown(dir string, logger *zap.Logger) error {
 	if logger == nil {
@@ -435,12 +391,13 @@ func Teardown(dir string, logger *zap.Logger) error {
 }
 
 func teardownLocked(p paths, logger *zap.Logger) error {
-	// qemu's teardown: a graceful poweroff over ssh, signals when that
-	// fails, then every file of the VM.
-	if err := qemu.TeardownConfig(qemu.Config{Name: guestName, CacheDir: p.vm()}, false, logger); err != nil {
+	provider := defaultProvider()
+	if st, err := loadState(p); err == nil {
+		provider = st.provider()
+	}
+	if err := newBackend(provider, p, logger).teardown(); err != nil {
 		return err
 	}
-	_ = os.Remove(p.vm()) // only when empty
 	if err := os.RemoveAll(p.client()); err != nil {
 		return err
 	}
@@ -474,7 +431,7 @@ func teardownCommand(p paths) string { return command(p, "teardown") }
 // command is the y-cluster dockerhost command line for the state
 // directory p, with DirEnv only when p is not the default.
 func command(p paths, sub string) string {
-	if home, err := os.UserHomeDir(); err == nil && p.dir() == filepath.Join(home, ".cache", "y-cluster-dockerhost") {
+	if isDefaultDir(p) {
 		return "y-cluster dockerhost " + sub
 	}
 	return DirEnv + "=" + shquote.Quote(p.dir()) + " y-cluster dockerhost " + sub
@@ -507,7 +464,7 @@ func Env(dir string, getenv func(string) string) (string, error) {
 		return "", err
 	}
 	if err == nil && !st.ReadyAt.IsZero() {
-		if _, running := guestRunning(p.vm()); running {
+		if _, running := newBackend(st.provider(), p, nil).running(); running {
 			return renderEnv(st, p.client()), nil
 		}
 	}
@@ -524,8 +481,8 @@ var ErrGuestDown = errors.New("the dockerhost guest does not run")
 
 // BuildkitClient returns the buildkitd address and TLS client directory
 // of the guest in dir, the BUILDKIT_HOST and BUILDKIT_TLS_DIR that Env
-// exports. found is false when no guest was provisioned. Reads files
-// only, as Env does.
+// exports. found is false when no guest was provisioned. Never dials the
+// guest, as Env does not.
 func BuildkitClient(dir string) (addr, tlsDir string, found bool, err error) {
 	p := paths(dir)
 	st, err := loadState(p)
@@ -535,7 +492,7 @@ func BuildkitClient(dir string) (addr, tlsDir string, found bool, err error) {
 	if err != nil {
 		return "", "", true, err
 	}
-	if _, running := guestRunning(p.vm()); !running || st.ReadyAt.IsZero() {
+	if _, running := newBackend(st.provider(), p, nil).running(); !running || st.ReadyAt.IsZero() {
 		return "", "", true, fmt.Errorf("%w: start it with `%s`", ErrGuestDown, command(p, "provision"))
 	}
 	return st.BuildkitHostURL(), p.client(), true, nil
@@ -560,11 +517,12 @@ func renderEnv(st State, clientDir string) string {
 type Status struct {
 	Dir       string
 	State     *State
-	PID       int
+	Provider  string
 	Running   bool
+	Process   string // what a running guest is on the host: a pid, a container
 	Health    *Health
 	Activity  string // busy, idle, or why it is unknown
-	SSH       string
+	Shell     string // the command that opens a shell in the guest
 	ClientDir string
 }
 
@@ -583,10 +541,10 @@ func GetStatus(ctx context.Context, dir string) (Status, error) {
 		return s, err
 	}
 	s.State = &st
-	s.PID, s.Running = guestRunning(p.vm())
-	if cfg, err := qemu.GuestConfig(p.vm(), guestName); err == nil {
-		s.SSH = cfg.SSHCommand()
-	}
+	s.Provider = st.provider()
+	b := newBackend(s.Provider, p, nil)
+	s.Process, s.Running = b.running()
+	s.Shell = b.shell()
 	if !s.Running {
 		return s, nil
 	}
@@ -594,7 +552,7 @@ func GetStatus(ctx context.Context, dir string) (Status, error) {
 	s.Health = &h
 	ectx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	if out, err := guestExec(ectx, p.vm(), "sudo "+guestIdleCommand+" status"); err == nil {
+	if out, err := b.exec(ectx, guestIdleCommand+" status"); err == nil {
 		s.Activity = strings.TrimSpace(string(out))
 	} else {
 		s.Activity = "unknown: " + err.Error()

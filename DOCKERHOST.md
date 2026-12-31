@@ -1,21 +1,29 @@
-# dockerhost: a container daemon in a KVM guest
+# dockerhost: a container daemon in a guest VM
 
-`y-cluster dockerhost` runs dockerd and buildkitd in a KVM guest and tells clients how to reach
+`y-cluster dockerhost` runs dockerd and buildkitd in a guest VM and tells clients how to reach
 them, so that builds and Testcontainers suites run unchanged on the host as clients.
 
-It is for machines that must not run a container daemon on the host: hardened hosts, where
-the daemon would be root-equivalent for the user, and machines where policy says the container
-daemon must not run on the host itself. Those hosts have KVM.
+| provider | the guest | for |
+|---|---|---|
+| `qemu` | a KVM guest on a tap device root prepared | Linux machines that must not run a container daemon on the host: hardened hosts, where the daemon would be root-equivalent for the user, and machines where policy says so |
+| `applecontainer` | one container on Apple's [container](https://github.com/apple/container) tool, which is a VM of its own | macOS 26 without Docker Desktop; the default on macOS |
 
-Status: implemented. The guest, its daemons, TLS, the lifecycle and the idle reaper are tested
-on a real KVM guest behind the test harness's loopback forwards (Testing). The product path,
-a guest on a tap device that root prepared, has been run with the CLI and the exposure checks
-by hand (Exposure checks); `TestDockerhost_Tap` automates both.
+The client contract, the lifecycle and the refusals below are the same for both. Where the
+providers differ, sections describe the qemu guest and [On macOS](#on-macos-applecontainer) the
+other one.
+
+Status: implemented. For qemu the guest, its daemons, TLS, the lifecycle and the idle reaper are
+tested on a real KVM guest behind the test harness's loopback forwards (Testing). The product
+path, a guest on a tap device that root prepared, has been run with the CLI and the exposure
+checks by hand (Exposure checks); `TestDockerhost_Tap` automates both. The remote-only plugin has
+run in the qemu guest's definition on Ubuntu with systemd and cloud-init, not yet on KVM. For
+applecontainer `TestApplecontainerDockerhost` covers the product path.
 
 ## Using it
 
-Once per machine, root prepares a tap device (One-time root setup), and the user who runs the
-guest names it in `~/.config/y-cluster/dockerhost.yaml`:
+On macOS nothing has to be prepared or configured. On a KVM host, once per machine, root prepares a
+tap device (One-time root setup), and the user who runs the guest names it in
+`~/.config/y-cluster/dockerhost.yaml`:
 
 ```yaml
 network:
@@ -47,6 +55,33 @@ y-cluster dockerhost teardown         # guest, disk, certificates and state
 State lives in `~/.cache/y-cluster-dockerhost` (0700); `$Y_CLUSTER_DOCKERHOST_DIR` overrides it,
 which y-cluster's tests use. `y-cluster teardown` without `-c` lists the dockerhost with its own
 teardown command.
+
+### The daemon is always remote
+
+The guest never emulates a local daemon: no host directory is shared with it, and no published
+port is forwarded to the host's 127.0.0.1. Its dockerd refuses the requests that would need
+either, because they do not fail by themselves. A bind mount of a client path mounts an empty
+directory that dockerd makes in the guest, and a port published on 127.0.0.1 listens where no
+client is. The same code would fail on any other remote daemon, a CI environment's included.
+
+| refused, `docker` or API | instead |
+|---|---|
+| bind mounts of host paths (`-v /path:...`, `--mount type=bind`) | copy files in, or a named volume |
+| volumes on a host path (`-o o=bind -o device=/path`) | a plain named volume |
+| ports published on a loopback address (`-p 127.0.0.1:8080:80`) | leave out the address, and connect to the host in `DOCKER_HOST` |
+
+```
+$ docker run -v $PWD:/src busybox
+docker: Error response from daemon: authorization denied by plugin y-cluster-remote-only: y-cluster
+dockerhost: bind mount of host path /home/u/repo: the daemon is remote and does not see this machine's
+files; copy them into the container or use a named volume
+```
+
+Paths that mean the daemon's own machine are allowed: `/var/run/docker.sock` (Testcontainers' Ryuk
+mounts it), `/lib/modules`, `/dev`, `/proc` and `/sys` (clusters in containers do). There is no
+switch. It is dockerd's authorization plugin (`pkg/dockerhost/remoteonly`) and a guardrail for
+portability, not a security boundary: whoever has the client certificate is root in the guest.
+y-cluster's own docker provider publishes on 127.0.0.1 by default, so it is refused too.
 
 ### Sharing
 
@@ -85,7 +120,9 @@ decides what that is.
 | Docker contexts | Not used | Testcontainers Java 2.0.5, Go v0.42.0 and Node 11.13.0 all ignore them and silently use `/var/run/docker.sock`, while the docker CLI follows the context. A context pointing at the guest would split CLI and tests between two daemons. |
 | Daemon access | tcp + TLS client certificates | A plain TCP port is open to every local user, and the Docker API is root in the guest. tcp+TLS needs only `DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH`, which a build tool such as turbo can pass through to tasks. |
 | Published ports | Reached at the guest's own address, found through `DOCKER_HOST` | Testcontainers derives `getHost()` from a tcp `DOCKER_HOST`. No 127.0.0.1 assumption, no port forwarding of published ports. |
-| Network | A tap device root prepared, by name and subnet | y-cluster never creates network devices, never runs as root and never changes the host's firewall. |
+| Local-only features | Refused, in both providers, without a switch | They fail misleadingly or not at all on a remote daemon, and then in CI. |
+| Network, qemu | A tap device root prepared, by name and subnet | y-cluster never creates network devices, never runs as root and never changes the host's firewall. |
+| Network, applecontainer | A vmnet network of the guest's own, made by Apple's tool | Needs no root, and gives the guest an address the Mac reaches. |
 | buildkitd | Rootful in the guest | Guest root is not host root, as for dockerd; the rootless variant buys nothing inside a disposable guest and depends on the guest kernel's unprivileged user namespaces. |
 | Idle reaper | In the guest | Needs no host scheduler: hardened hosts have no systemd user manager for the user (no linger) and no `at`. |
 | In-cluster BuildKit | ystack's rootless buildkitd stays as it is | dockerhost is for builds outside a cluster. |
@@ -129,7 +166,8 @@ export BUILDKIT_TLS_DIR='<client dir>'
   `unset DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH BUILDKIT_HOST BUILDKIT_TLS_DIR`,
   so after a teardown or an idle poweroff it falls back to the local socket instead of dialing a
   guest that is gone. A guest still in its first boot is not announced.
-- `env` reads files only: fast, and safe in a shell profile.
+- `env` never connects to the guest: it reads files and, on macOS, asks `container` whether the
+  guest runs. It takes about 50 ms, and is safe in a shell profile.
 
 Rejected forms, with the reason:
 
@@ -141,7 +179,8 @@ Rejected forms, with the reason:
 
 ## The guest
 
-Made by the qemu provider (`pkg/provision/qemu`, `ProvisionGuest`): the same disk, cloud-init
+This section is the qemu guest; [On macOS](#on-macos-applecontainer) has the other one. Made by
+the qemu provider (`pkg/provision/qemu`, `ProvisionGuest`): the same disk, cloud-init
 NoCloud seed (`cloud-localds`), tap attachment and preflight, process handling and teardown as a
 cluster node, without k3s and without a kubeconfig context. The guest definition is
 `pkg/dockerhost/guest/` and `pkg/dockerhost/guest.go`.
@@ -152,6 +191,7 @@ cluster node, without k3s and without a kubeconfig context. The guest definition
 | network | A tap device by name, with a static address on its subnet (`network-config` in the seed); the tap may be a port of a bridge that carries the gateway address. The guest reaches the internet through the host's NAT and resolves through public resolvers (default 1.1.1.1 and 9.9.9.9; the host's own resolver is unreachable from the guest by design). |
 | dockerd | `docker-ce` 29.8.2 and `containerd.io` 2.3.6 from Docker's apt repository, whose signature apt checks with Docker's key (written by cloud-init, fingerprint `9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88` pinned in a test). The packages are held. Rootful in the guest; `-H fd:// -H tcp://0.0.0.0:2376` with `tls`, `tlsverify` and the CA in `daemon.json`. The unix socket stays root's, inside the guest. Logs rotate (json-file, 3 × 20 MB per container). |
 | buildkitd | BuildKit v0.33.1 from the GitHub release, unpacked only after its SHA-256 matched the pin. Rootful in the guest, OCI worker (runc), garbage collection on; `tcp://0.0.0.0:8547` with the server certificate and client verification against the same CA. RUN steps use the guest's network namespace (BuildKit's default without CNI). |
+| remote-only plugin | `/usr/local/sbin/y-cluster-dockerhost-remote-only`, a systemd unit ordered before dockerd, which does not start without it. y-cluster carries the program for the guest's architecture (`scripts/build-dockerhost-guest.sh`), and it reaches the guest through cloud-init like the other files. |
 | BuildKit in dockerd | Serves `docker build`/`buildx` and `docker compose build` with the client's buildx. |
 | certificates | Issued by provision for each new guest: a CA, a server certificate with the address clients dial as its only SAN, one client certificate; ECDSA P-256, valid 90 days. **The CA's private key is never written anywhere** -- not to the guest, not to the host; it signs the two certificates in memory and is dropped. Re-issuing means recreating the guest, which issues everything under a new CA. The server key reaches the guest in the NoCloud seed; the seed and the rendered user-data are 0600 in the 0700 state directory and are deleted once the first boot is over. The client key never enters the guest (tested). |
 | disk | The guest's own qcow2, backed by the verified image, 60G sparse by default: the image store and the build caches. No host directory is shared. BuildKit garbage-collects its cache; the recreate cycle bounds the rest. |
@@ -159,9 +199,10 @@ cluster node, without k3s and without a kubeconfig context. The guest definition
 | ssh | cloud-init's `ystack` user with a key generated per guest (in the state directory), for provision's checks and a graceful poweroff; `status` prints the command. |
 | registry | The guest cannot reach `builds-registry.ystack.svc.cluster.local`; y-build needs `IMPORT_CACHE=false EXPORT_CACHE=false` (skaffold configs already set them). |
 
-Guest-to-host connections are not needed by anything verified: Testcontainers' host access
-(`HostAccessPorts`) dials its sshd sidecar from the test process and tunnels back over that
-connection.
+Guest-to-host connections are closed here. Testcontainers' own host access (`HostAccessPorts`)
+needs none: it dials its sshd sidecar from the test process and tunnels back over that connection.
+A suite that has containers connect to a server in the test process directly does not work on a
+qemu dockerhost.
 
 ### Lifecycle
 
@@ -171,13 +212,14 @@ concurrent sessions wait for one boot instead of starting two. For an existing g
 | the guest | provision |
 |---|---|
 | runs and both daemons answer over TLS | reuses it (about 0.3 s) and renews its lease |
-| was powered off by its idle reaper | boots it again from its disk (about 25 s); images and build cache are still there |
+| was powered off by its idle reaper | boots it again from its disk (about 25 s, applecontainer 2 s); images and build cache are still there |
 | is older than `maxAge` | replaces it with a new one from the newest signed image once nobody uses it; a day past `maxAge` in any case |
-| runs daemon versions this y-cluster no longer pins | replaces it once nobody uses it |
-| was made with another network or size, does not answer, or never finished its first boot | replaces it |
+| runs daemon versions this y-cluster no longer pins, or an older guest definition (`guestRevision`) | replaces it once nobody uses it |
+| was made with another provider, network or size, does not answer, or never finished its first boot | replaces it |
 
-A new guest takes about a minute and a half (measured; see Testing). Replacing a guest discards
-its images and build cache and issues new certificates under a new CA. A failed provision tears
+A new guest takes about a minute and a half, on applecontainer 4 s (measured; see Testing).
+Replacing a guest discards its images and build cache and issues new certificates under a new CA;
+what the new guest needs is downloaded before the old one is removed. A failed provision tears
 the half-made guest down and keeps its console log as `last-failure-console.log`.
 
 Health is what a client sees: `GET /_ping` on dockerd and `Control.ListWorkers` on buildkitd
@@ -194,18 +236,78 @@ The guest powers itself off when nobody uses it: a systemd timer in the guest ch
 and frees the memory; the disk stays for the next provision.
 
 - In use means an established TCP connection in the guest's own network namespace other than
-  ssh and loopback: a docker or buildctl client, a client of a published port (Testcontainers'
-  Ryuk connection lasts the whole test session), a pull or push under way.
+  ssh and loopback: a docker or buildctl client, a pull or push under way.
+- A client of a published port is not seen, since its connection is translated into the
+  container's namespace. A test session keeps the guest through its docker client; an
+  application that only uses a database in a container for longer than `idleTimeout` does not.
 - Running containers alone do not count, so a forgotten `docker run -d` does not keep the guest
   up forever.
-- Every `provision` renews the lease (over ssh), so a session that provisions before each run keeps
+- Every `provision` renews the lease, so a session that provisions before each run keeps
   the guest.
 - A service stack left running in containers (a Prometheus, an S3 stand-in) is not use either, so
   it stops with the guest after `idleTimeout`. Raise `idleTimeout` in the configuration for such
   use: the next `provision` applies it with the lease, without recreating the guest.
 - The reason goes to the guest's console, which the host keeps in the VM's console log.
 
+## On macOS: applecontainer
+
+Needs macOS 26 on Apple silicon with Apple's container tool, its services running
+(`container system start`), and the docker CLI. There is no root step and no required
+configuration. `~/.config/y-cluster/dockerhost.yaml` is optional and takes the keys above, except
+that `network` has only `guestAddress`:
+
+```yaml
+# provider: applecontainer          # the default on macOS
+# network:
+#   guestAddress: 192.168.123.254/24  # default; the guest's fixed address and with it the subnet
+```
+
+Choose another `guestAddress` when the default subnet is taken, the last host address of the
+subnet: vmnet hands out addresses from the start of it.
+
+| aspect | built |
+|---|---|
+| image | Docker's own `docker:29.8.2-dind`, by digest. dockerd and containerd are in it, at the versions the qemu guest has. The kernel is Apple's. |
+| guest | One container, `y-cluster-dockerhost`, with every capability and no masked paths: what docker's `--privileged` is, inside a VM of its own. `applecontainer-boot.sh` does on every start what systemd and cloud-init do in the qemu guest, and starts buildkitd and the plugin again when they exit. |
+| network | A vmnet network of its own. The container gets another address on every start, so the guest adds a fixed one to its interface, which clients use and the server certificate names. |
+| disk | One volume, `diskSize`, sparse: the image store and the build cache. No directory of the Mac is mounted. |
+| files | Copied in with `container exec` before the first boot goes on: the same as the qemu guest's, with the server key and never the client's. BuildKit is downloaded on the Mac and checked against its digest. |
+| amd64 images | Run under Rosetta. |
+| memory | The VM takes memory as it needs it, up to `memory`, and returns none until it stops. The idle reaper stops it; `container stop y-cluster-dockerhost` does it now, and the next `provision` starts it. |
+| logs | `container logs y-cluster-dockerhost`: dockerd, buildkitd and the plugin. |
+
+### What the guest reaches
+
+There is no firewall outside the guest that y-cluster could rely on, so the guest filters its own
+egress (`applecontainer-egress.sh`), for containers, builds and itself:
+
+- the internet: open;
+- the Mac: its DNS, and TCP ports 49152-65535, where macOS puts a server that listens on port 0.
+  A test that starts a server and has a container connect to it works, and the Mac's ordinary
+  services are out of reach;
+- everything else in 10/8, 172.16/12, 192.168/16, 100.64/10 and 169.254/16, the LAN and other
+  containers and clusters on the Mac included: refused, with a TCP reset.
+
+It is a guardrail: a privileged container is root in the guest and can remove it. A hostile image
+is not what it is for.
+
+### Coming from Docker Desktop
+
+- Quitting Docker Desktop is enough. Uninstalling it takes its docker CLI and its credential helper
+  along: `docker` is usually a link into `/Applications/Docker.app`. Install the CLI another way
+  first, and replace `"credsStore": "desktop"` in `~/.docker/config.json`, or pulls fail.
+- Run `eval "$(y-cluster dockerhost env)"`; no docker context is used (Decisions).
+- `docker.client.strategy` in `~/.testcontainers.properties` can pin Testcontainers for Java to a
+  local socket; remove that line.
+- macOS may ask whether the app that runs the client, a terminal or an IDE, may find devices on
+  local networks. It needs Allow (System Settings > Privacy & Security > Local Network): the
+  guest's address is one.
+
 ## Patching
+
+This is the qemu guest. The applecontainer guest has no package updates of its own: the image and
+BuildKit are pinned, change with y-cluster releases, and `maxAge` recreates the guest and its
+certificates.
 
 - **The guest is recreated on a cycle**, from the newest signed cloud image: `maxAge`, default 14
   days, at most 60, enforced by provision (as soon as the guest is idle, and a day later in any
@@ -358,17 +460,26 @@ gateway address on the bridge.
 
 Hold for host Docker, a CI environment's `tcp://dockerd:2375`, and the dockerhost alike.
 
+A dockerhost enforces rule 2, and rule 1 for published ports (The daemon is always remote).
+
 1. Address containers with `getHost()`/`Host(ctx)` and the mapped port. Never `localhost`/`127.0.0.1`.
 2. No bind mounts of host paths. Copy files in (`withCopyFileToContainer`, `Files:`) or use named
    volumes and `exec`. A lint rule against `withBindMounts` helps keep this.
 3. Prefer random host ports. A fixed port must be advertised with the daemon's host, not
    localhost, and collides with any concurrent run on the same daemon (and with a run less than
    ~10 s earlier, before Ryuk reaps).
-4. No `host.docker.internal`; use Testcontainers host access.
+4. No `host.docker.internal`; use Testcontainers host access. Containers that connect to a server in
+   the test process by address work where the daemon's network allows it: on applecontainer when
+   the server listens on port 0, not on a qemu dockerhost.
 5. testcontainers-go host access needs the fix in testcontainers/testcontainers-go#3877 (merged
    2026-09-04, not in v0.44.0), so a consumer pins a testcontainers-go version that has it.
 
-## Consumer status (verified against a stand-in daemon, before the guest existed)
+## Consumer status
+
+On applecontainer, a downstream repository's whole integration test suite, eight packages in Go
+and Node with k3s in containers among them, passes against the guest with its default size.
+
+Before the KVM guest existed:
 
 A downstream repository's integration tests were run against a stand-in remote daemon (see
 below). Which of them work follows the rules above:
@@ -404,7 +515,10 @@ BuildKit v0.33.0 with TLS. The consumers have not yet run against the KVM guest.
 ## Testing
 
 ```sh
-go test ./pkg/dockerhost/ ./pkg/provision/qemu/ ./cmd/y-cluster/   # unit tests; no VM
+scripts/build-dockerhost-guest.sh                                       # first: what y-cluster embeds
+go test ./pkg/dockerhost/... ./pkg/provision/qemu/ ./cmd/y-cluster/     # unit tests; no VM
+# applecontainer, on a Mac; leaves a dockerhost in use alone
+go test -tags e2e,applecontainer -run TestApplecontainerDockerhost ./e2e/
 # a real guest; docker and buildctl clients on PATH or named by the variables
 Y_CLUSTER_E2E_DOCKER=... Y_CLUSTER_E2E_BUILDCTL=... \
   go test -tags 'e2e kvm' -run TestDockerhost_TestForwards -timeout 60m ./e2e/
@@ -422,7 +536,14 @@ directories, no CA key and no client key in the guest), idempotent provision, th
 powering the guest off, `env` after that, the restart from the disk with its image cache, and
 teardown.
 
+`TestApplecontainerDockerhost` covers the same on applecontainer, on the product path, with a
+published port, builds for both architectures and what containers reach. `test.sh` runs it when
+the container services run.
+
 Measured on a development host (4 GB / 2 vCPU guest, image already downloaded): a new guest
 in 1m23s, of which the first boot (apt install of the pinned packages, the BuildKit download,
 both daemons up) took 52 s; a reused guest in 0.27 s; a restart after the idle reaper in 23 s; a
 cold `docker run busybox` 2 s and a cold `buildctl build` 2 s.
+
+Measured on a MacBook with an M5 Pro, downloads done: a new applecontainer guest in 4 s, a reused
+one in 0.2 s, a restart in 1.6 s.

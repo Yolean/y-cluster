@@ -3,10 +3,7 @@
 package e2e
 
 import (
-	"bufio"
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/base64"
 	"io"
 	"net"
@@ -14,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -45,29 +41,6 @@ import (
 //	Y_CLUSTER_E2E_DOCKERHOST_IFNAME=ycd0 Y_CLUSTER_E2E_DOCKERHOST_GUEST_ADDRESS=192.168.123.2/24 \
 //	  go test -tags 'e2e kvm' -run TestDockerhost_Tap -timeout 30m ./e2e/
 
-// dockerhostClients returns the docker CLI and the buildctl command
-// line, bin being the y-cluster binary under test.
-func dockerhostClients(t *testing.T, bin string) (docker string, buildctl []string) {
-	t.Helper()
-	docker = os.Getenv("Y_CLUSTER_E2E_DOCKER")
-	if docker == "" {
-		p, err := exec.LookPath("docker")
-		if err != nil {
-			t.Skip("docker not on PATH (or set Y_CLUSTER_E2E_DOCKER); the dockerhost e2e tests drive the guest with it")
-		}
-		docker = p
-	}
-	if p := os.Getenv("Y_CLUSTER_E2E_BUILDCTL"); p != "" {
-		return docker, []string{p}
-	}
-	return docker, []string{bin, "buildctl"}
-}
-
-func mustBuildctl(t *testing.T, env []string, buildctl []string, args ...string) string {
-	t.Helper()
-	return mustClient(t, env, buildctl[0], append(buildctl[1:len(buildctl):len(buildctl)], args...)...)
-}
-
 func requireKVM(t *testing.T) {
 	t.Helper()
 	if _, err := os.Stat("/dev/kvm"); err != nil {
@@ -76,72 +49,6 @@ func requireKVM(t *testing.T) {
 	if err := qemu.CheckPrerequisites(); err != nil {
 		t.Skip(err)
 	}
-}
-
-// sharedDockerhostImages keeps the verified cloud images across test
-// runs; provision never prunes a directory it is given.
-func sharedDockerhostImages(t *testing.T) string {
-	t.Helper()
-	base, err := os.UserCacheDir()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return filepath.Join(base, "y-cluster-e2e", "dockerhost-images")
-}
-
-// dockerhostEnv runs the built binary's `dockerhost env` against dir
-// and parses the export lines.
-func dockerhostEnv(t *testing.T, bin, dir string, extraEnv ...string) (map[string]string, string) {
-	t.Helper()
-	cmd := exec.Command(bin, "dockerhost", "env")
-	cmd.Env = append(append(os.Environ(), dockerhost.DirEnv+"="+dir), extraEnv...)
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("dockerhost env: %v", err)
-	}
-	vars := map[string]string{}
-	re := regexp.MustCompile(`^export ([A-Z_]+)='(.*)'$`)
-	sc := bufio.NewScanner(strings.NewReader(string(out)))
-	for sc.Scan() {
-		if m := re.FindStringSubmatch(sc.Text()); m != nil {
-			vars[m[1]] = m[2]
-		}
-	}
-	return vars, string(out)
-}
-
-// clientEnv is os.Environ with the contract's variables replaced.
-func clientEnv(vars map[string]string) []string {
-	var env []string
-	for _, kv := range os.Environ() {
-		k, _, _ := strings.Cut(kv, "=")
-		if _, ours := vars[k]; !ours && k != "DOCKER_CONTEXT" && k != "DOCKER_CONFIG" {
-			env = append(env, kv)
-		}
-	}
-	for k, v := range vars {
-		env = append(env, k+"="+v)
-	}
-	return env
-}
-
-func runClient(t *testing.T, env []string, name string, args ...string) (string, error) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Env = env
-	out, err := cmd.CombinedOutput()
-	return string(out), err
-}
-
-func mustClient(t *testing.T, env []string, name string, args ...string) string {
-	t.Helper()
-	out, err := runClient(t, env, name, args...)
-	if err != nil {
-		t.Fatalf("%s %v: %v\n%s", filepath.Base(name), args, err, out)
-	}
-	return out
 }
 
 func guestExec(t *testing.T, dir, command string) string {
@@ -154,60 +61,6 @@ func guestExec(t *testing.T, dir, command string) string {
 	}
 	return string(out)
 }
-
-// assertRefusesWithoutCertificate checks that both ports talk
-// TLS only, and only to a client with a certificate from the guest's
-// CA.
-func assertRefusesWithoutCertificate(t *testing.T, address, dockerPort, buildkitPort, clientDir string) {
-	t.Helper()
-	ca, err := os.ReadFile(filepath.Join(clientDir, "ca.pem"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	trust := func() *tls.Config {
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(ca) {
-			t.Fatal("ca.pem holds no certificate")
-		}
-		return &tls.Config{RootCAs: pool, ServerName: address, MinVersion: tls.VersionTLS12}
-	}
-	for _, port := range []string{dockerPort, buildkitPort} {
-		addr := net.JoinHostPort(address, port)
-
-		// TLS without a client certificate: the server's certificate
-		// verifies, and the server ends the session.
-		get := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{TLSClientConfig: trust(), ForceAttemptHTTP2: true, DisableKeepAlives: true}}
-		resp, err := get.Get("https://" + addr + "/_ping")
-		if err == nil {
-			body, _ := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-			t.Errorf("%s answered a client without a certificate: %s %q", addr, resp.Status, body)
-		} else {
-			t.Logf("%s without a client certificate: %v", addr, err)
-		}
-
-		// Plain TCP: no API without TLS.
-		conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
-		if err != nil {
-			t.Fatalf("dial %s: %v", addr, err)
-		}
-		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-		_, _ = io.WriteString(conn, "GET /_ping HTTP/1.1\r\nHost: x\r\n\r\n")
-		reply, _ := io.ReadAll(io.LimitReader(conn, 4096))
-		_ = conn.Close()
-		if strings.Contains(string(reply), "\r\n\r\nOK") || strings.HasPrefix(string(reply), "HTTP/1.1 200") {
-			t.Errorf("%s answered plain HTTP: %q", addr, reply)
-		}
-		t.Logf("%s plain HTTP: %q", addr, firstLine(string(reply)))
-	}
-}
-
-func firstLine(s string) string {
-	l, _, _ := strings.Cut(s, "\n")
-	return strings.TrimSpace(l)
-}
-
-const buildContextDockerfile = "FROM busybox:1.37\nRUN echo built-in-the-dockerhost > /built\n"
 
 func TestDockerhost_TestForwards(t *testing.T) {
 	requireKVM(t)
@@ -293,6 +146,7 @@ func TestDockerhost_TestForwards(t *testing.T) {
 		t.Errorf("docker run: %q", out)
 	}
 	t.Logf("TIMING docker run busybox (cold pull): %s", time.Since(runStart).Round(time.Second))
+	assertRefusesLocalOnly(t, env, docker)
 
 	// buildkitd: a Dockerfile build, exported to the client.
 	ctxDir := t.TempDir()
@@ -408,7 +262,7 @@ func assertGuestDefinition(t *testing.T, dir, clientDir string) {
 	if out := guestExec(t, dir, "systemctl is-enabled unattended-upgrades.service; apt-config dump APT::Periodic::Unattended-Upgrade"); !strings.Contains(out, "enabled") || !strings.Contains(out, `"1"`) {
 		t.Errorf("unattended-upgrades must stay on in the guest: %s", out)
 	}
-	if out := guestExec(t, dir, "systemctl is-active y-cluster-dockerhost-idle.timer buildkit.service docker.service"); strings.Count(out, "active") != 3 {
+	if out := guestExec(t, dir, "systemctl is-active y-cluster-dockerhost-idle.timer y-cluster-dockerhost-remote-only.service buildkit.service docker.service"); strings.Count(out, "active") != 4 {
 		t.Errorf("units: %s", out)
 	}
 	if out := guestExec(t, dir, "findmnt -rn -t 9p,virtiofs,nfs,cifs || true"); strings.TrimSpace(out) != "" {

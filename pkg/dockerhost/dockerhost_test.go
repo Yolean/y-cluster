@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"go.uber.org/zap"
+
 	"github.com/Yolean/y-cluster/pkg/inventory"
 	"github.com/Yolean/y-cluster/pkg/shquote"
 )
@@ -27,14 +29,111 @@ func readyState() State {
 		MaxAge:       "336h",
 		CreatedAt:    created,
 		ReadyAt:      created.Add(3 * time.Minute),
-		Pins:         currentPins(),
+		Pins:         currentPins(ProviderQEMU),
 	}
 }
 
 func exampleHost() Config {
-	c := Config{Network: Network{Ifname: "ycd0", GuestAddress: "192.168.123.2/24"}}
+	c := Config{Provider: ProviderQEMU, Network: Network{Ifname: "ycd0", GuestAddress: "192.168.123.2/24"}}
 	c.ApplyDefaults()
 	return c
+}
+
+// fakeBackend is a guest without a VM.
+type fakeBackend struct {
+	backend
+	up         *bool
+	notReady   error
+	prepareErr error
+	started    int
+	torndown   int
+}
+
+func (f *fakeBackend) prepare(context.Context, Options) (ImageState, error) {
+	return ImageState{}, f.prepareErr
+}
+
+func (f *fakeBackend) ready(context.Context) error { return f.notReady }
+func (f *fakeBackend) running() (string, bool)     { return "fake", *f.up }
+func (f *fakeBackend) start(context.Context) error { f.started++; return nil }
+func (f *fakeBackend) teardown() error             { f.torndown++; return nil }
+
+func stubBackend(t *testing.T, f *fakeBackend) {
+	t.Helper()
+	restore := newBackend
+	newBackend = func(string, paths, *zap.Logger) backend { return f }
+	t.Cleanup(func() { newBackend = restore })
+}
+
+// A host that cannot run guests right now, such as a Mac after a reboot
+// before `container system start`, must not cost the guest its disk.
+func TestProvision_HostNotReadyLeavesTheGuest(t *testing.T) {
+	t.Setenv("Y_CLUSTER_INVENTORY_DIR", t.TempDir())
+	dir := t.TempDir()
+	if err := saveState(paths(dir), readyState()); err != nil {
+		t.Fatal(err)
+	}
+	down := false
+	f := &fakeBackend{up: &down, notReady: errors.New("services are not running")}
+	stubBackend(t, f)
+	_, err := Provision(context.Background(), Options{Dir: dir, Config: exampleHost()}, nil)
+	if err == nil || !strings.Contains(err.Error(), "services are not running") {
+		t.Fatalf("got %v", err)
+	}
+	if f.started != 0 || f.torndown != 0 {
+		t.Errorf("started %d, torn down %d", f.started, f.torndown)
+	}
+	if _, err := loadState(paths(dir)); err != nil {
+		t.Errorf("state: %v", err)
+	}
+}
+
+// A new guest whose image cannot be fetched must not cost the old one.
+func TestProvision_FailedPrepareLeavesTheGuest(t *testing.T) {
+	t.Setenv("Y_CLUSTER_INVENTORY_DIR", t.TempDir())
+	dir := t.TempDir()
+	if err := saveState(paths(dir), readyState()); err != nil {
+		t.Fatal(err)
+	}
+	up := true
+	f := &fakeBackend{up: &up, prepareErr: errors.New("no network")}
+	stubBackend(t, f)
+	bigger := exampleHost()
+	bigger.MemoryMB = 8192
+	if _, err := Provision(context.Background(), Options{Dir: dir, Config: bigger}, nil); err == nil || !strings.Contains(err.Error(), "no network") {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := loadState(paths(dir)); err != nil || f.torndown != 0 {
+		t.Errorf("torn down %d, state: %v", f.torndown, err)
+	}
+}
+
+// A guest that stops while it is waited for fails the wait at once, but one
+// failed look at the host does not.
+func TestWaitHealthy_GuestStopped(t *testing.T) {
+	up := false
+	start := time.Now()
+	err := waitHealthy(context.Background(), &fakeBackend{up: &up}, readyState(), t.TempDir(), zap.NewNop())
+	if err == nil || !strings.Contains(err.Error(), "stopped before its daemons answered") {
+		t.Fatalf("got %v", err)
+	}
+	if took := time.Since(start); took < 400*time.Millisecond || took > 10*time.Second {
+		t.Errorf("gave up after %s", took)
+	}
+}
+
+// State written before there was a provider is a qemu guest's, on any host.
+func TestState_WithoutProviderIsQEMU(t *testing.T) {
+	st := readyState()
+	if st.Provider != "" || st.provider() != ProviderQEMU {
+		t.Errorf("provider %q", st.provider())
+	}
+	if _, ok := newBackend(st.provider(), paths(t.TempDir()), nil).(*qemuBackend); !ok {
+		t.Error("not the qemu backend")
+	}
+	if _, ok := newBackend(ProviderApplecontainer, paths(t.TempDir()), nil).(*appleBackend); !ok {
+		t.Error("not the applecontainer backend")
+	}
 }
 
 func TestDecideExisting(t *testing.T) {
@@ -54,6 +153,14 @@ func TestDecideExisting(t *testing.T) {
 	moved.ApplyDefaults()
 	longer := exampleHost()
 	longer.IdleTimeout = "12h"
+	oldGuest := st
+	oldGuest.Pins.Guest = 0
+	apple := Config{Provider: ProviderApplecontainer}
+	apple.ApplyDefaults()
+	appleState := st
+	appleState.Provider, appleState.Network, appleState.Pins = ProviderApplecontainer, apple.Network, currentPins(ProviderApplecontainer)
+	otherImage := appleState
+	otherImage.Pins.Image = "0000"
 
 	for _, tc := range []struct {
 		name    string
@@ -77,6 +184,11 @@ func TestDecideExisting(t *testing.T) {
 		{"a day past max age, in use", st, exampleHost(), true, ancient, true, actReplace, "a day past"},
 		{"new pins, idle", otherPins, exampleHost(), true, young, false, actReplace, "pins"},
 		{"new pins, in use", otherPins, exampleHost(), true, young, true, actReuse, "pins"},
+		{"an older guest definition, idle", oldGuest, exampleHost(), true, young, false, actReplace, "guest definition 1"},
+		{"an older guest definition, in use", oldGuest, exampleHost(), true, young, true, actReuse, "guest definition 1"},
+		{"another provider", st, apple, true, young, true, actReplace, "provider"},
+		{"applecontainer", appleState, apple, true, young, false, actReuse, ""},
+		{"applecontainer, another image", otherImage, apple, true, young, false, actReplace, "image sha256"},
 		{"new pins, stopped", otherPins, exampleHost(), false, young, false, actReplace, "pins"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -99,9 +211,7 @@ func TestEnv(t *testing.T) {
 	dir := t.TempDir()
 	p := paths(dir)
 	running := false
-	restore := guestRunning
-	guestRunning = func(string) (int, bool) { return 4242, running }
-	t.Cleanup(func() { guestRunning = restore })
+	stubBackend(t, &fakeBackend{up: &running})
 	noEnv := func(string) string { return "" }
 
 	if out, err := Env(dir, noEnv); err != nil || out != "" {
@@ -283,9 +393,7 @@ func TestBuildkitClient(t *testing.T) {
 	dir := t.TempDir()
 	p := paths(dir)
 	running := false
-	restore := guestRunning
-	guestRunning = func(string) (int, bool) { return 4242, running }
-	t.Cleanup(func() { guestRunning = restore })
+	stubBackend(t, &fakeBackend{up: &running})
 
 	if _, _, found, err := BuildkitClient(dir); found || err != nil {
 		t.Fatalf("no guest: found %v, %v", found, err)

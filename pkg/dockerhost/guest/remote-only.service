@@ -1,0 +1,12 @@
+[Unit]
+Description=Refuse what only works with a local docker daemon (y-cluster dockerhost)
+Before=docker.service
+
+[Service]
+Type=notify
+ExecStart=/usr/local/sbin/y-cluster-dockerhost-remote-only /run/docker/plugins/y-cluster-remote-only.sock
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

@@ -16,3 +16,6 @@
 /.turbo/
 # what pnpm install writes, even without dependencies
 /node_modules/
+
+# scripts/build-dockerhost-guest.sh output, embedded by pkg/dockerhost
+/pkg/dockerhost/guest/bin/

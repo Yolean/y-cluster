@@ -2,6 +2,7 @@
 # test.sh -- run every test this host can support, in one shot.
 #
 # Always:
+#   the dockerhost guest's helper, which y-cluster embeds
 #   unit tests (no build tags) + go vet
 #   golangci-lint, if installed (CI installs it; dev machines opt in)
 #   lint of every shell script, if shellcheck is installed
@@ -9,7 +10,8 @@
 #   release pipeline runs against the published archive)
 #
 # If Apple's container services run (macOS 26):
-#   e2e test of the applecontainer provisioner
+#   e2e tests of the applecontainer provisioner and, with the docker CLI,
+#   of the dockerhost on it
 #
 # If Docker is reachable:
 #   e2e tests against a kwok container in Docker
@@ -33,8 +35,12 @@ sentinel=$(mktemp)
 printf 'apiVersion: v1\nkind: Config\nclusters:\n- name: y-cluster\n  cluster:\n    server: https://127.0.0.1:6443\ncontexts:\n- name: local\n  context:\n    cluster: y-cluster\n    user: y-cluster\nusers:\n- name: y-cluster\n  user: {}\n' > "$sentinel"
 sentinel_sum=$(sha256sum "$sentinel")
 
+echo "==> dockerhost guest helper"
+scripts/build-dockerhost-guest.sh
+
+echo
 echo "==> unit tests"
-KUBECONFIG="$sentinel" go test -count=1 ./...
+KUBECONFIG="$sentinel" Y_CLUSTER_REQUIRE_GUEST_HELPER=1 go test -count=1 ./...
 if [ "$sentinel_sum" != "$(sha256sum "$sentinel")" ]; then
   echo "FAIL: a unit test modified \$KUBECONFIG ($sentinel)" >&2
   exit 1
@@ -95,7 +101,7 @@ fi
 if command -v container >/dev/null 2>&1 && container system status >/dev/null 2>&1; then
   echo
   echo "==> e2e applecontainer (-tags=e2e,applecontainer)"
-  # Its own test only: the untagged e2e tests need Docker.
+  # Their own tests only: the untagged e2e tests need Docker.
   ac_kubeconfig=$(mktemp)
   KUBECONFIG="$ac_kubeconfig" go test -tags e2e,applecontainer -count=1 -timeout=20m -run '^TestApplecontainer' ./e2e/
   rm "$ac_kubeconfig"
